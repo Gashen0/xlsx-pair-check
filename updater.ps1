@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.4.1'
+$LocalUpdaterVersion = '2.5.0'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -143,8 +143,47 @@ function Find-Browser {
   return $null
 }
 
+function Ensure-KdocsBridge {
+  $bridgePath = Join-Path $AppRoot 'kdocs_bridge.ps1'
+  if (-not (Test-Path $bridgePath)) { return }
+  $healthUrl = 'http://127.0.0.1:18421/health'
+  $isAlive = {
+    try {
+      $r = [System.Net.HttpWebRequest]::Create($healthUrl)
+      $r.Method = 'GET'
+      $r.Timeout = 450
+      $resp = $r.GetResponse()
+      $code = [int]$resp.StatusCode
+      $resp.Close()
+      return ($code -eq 200)
+    } catch { return $false }
+  }
+  if (& $isAlive) { return }
+  try {
+    $vbsPath = Join-Path $AppRoot 'launch.vbs'
+    $wscriptExe = "$env:WINDIR\System32\wscript.exe"
+    if ((Test-Path $vbsPath) -and (Test-Path $wscriptExe)) {
+      Start-Process -FilePath $wscriptExe -ArgumentList "`"$vbsPath`" -Bridge" | Out-Null
+    } else {
+      $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+      Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$bridgePath`"" | Out-Null
+    }
+    for ($i = 0; $i -lt 12; $i++) {
+      Start-Sleep -Milliseconds 150
+      if (& $isAlive) {
+        Write-Log '金山云端本地桥接服务已启动 (127.0.0.1:18421)'
+        return
+      }
+    }
+    Write-Log '已触发金山云端本地桥接服务后台启动'
+  } catch {
+    Write-Log "启动金山云端桥接失败: $($_.Exception.Message)"
+  }
+}
+
 function Launch-AppHtml {
   param([string]$HtmlPath)
+  Ensure-KdocsBridge
   $uri = ([System.Uri]$HtmlPath).AbsoluteUri
   $browser = Find-Browser
   if ($browser) {
@@ -368,6 +407,18 @@ function Sync-ConfigAndUpdater {
         -ExpectedSha $expVbsSha -DestPath $vbsPath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
       if ($vbsUsed) {
         Write-Log "静默启动器 launch.vbs 已同步 ($vbsUsed)"
+      }
+    }
+  }
+  if ($BestManifest.bridge_sha256 -and $BestManifest.bridge_file) {
+    $bridgePath = Join-Path $AppRoot 'kdocs_bridge.ps1'
+    $expBridgeSha = ([string]$BestManifest.bridge_sha256).ToLowerInvariant()
+    $curBridgeSha = if (Test-Path $bridgePath) { (Get-FileHash -Path $bridgePath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+    if ($curBridgeSha -ne $expBridgeSha) {
+      $bridgeUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile ([string]$BestManifest.bridge_file) `
+        -ExpectedSha $expBridgeSha -DestPath $bridgePath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
+      if ($bridgeUsed) {
+        Write-Log "金山云端桥接 kdocs_bridge.ps1 已同步 ($bridgeUsed)"
       }
     }
   }
