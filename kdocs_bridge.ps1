@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.6.1'
+$BridgeVersion = '2.7.0'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -138,6 +138,27 @@ public class XpcWinAuto {
     mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
   }
 
+  public static void MoveCursor(int x, int y) {
+    SetCursorPos(x, y);
+  }
+
+  public static bool IsWindowMinimized(long hwnd) {
+    if (hwnd <= 0) return false;
+    try { return IsIconic((IntPtr)hwnd); } catch { return false; }
+  }
+
+  public static string GetWindowProcessName(long hwnd) {
+    if (hwnd <= 0) return "";
+    try {
+      uint pid = 0;
+      GetWindowThreadProcessId((IntPtr)hwnd, out pid);
+      if (pid == 0) return "";
+      return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName;
+    } catch {
+      return "";
+    }
+  }
+
   public static void SendKeysText(string keys) {
     SendKeys.SendWait(keys);
   }
@@ -181,6 +202,60 @@ public class XpcWinAuto {
     if (rootObj == null) return list;
     WalkRec((IXpcEl)rootObj, 0, maxDepth, maxNodes, list);
     return list;
+  }
+
+  public static string GetWindowTitle(long hwnd) {
+    if (hwnd <= 0) return "";
+    try {
+      EnsureUia();
+      object obj = _uia.ElementFromHandle((IntPtr)hwnd);
+      if (obj == null) return "";
+      object n = ((IXpcEl)obj).GetCurrentPropertyValue(30005);
+      return n == null ? "" : n.ToString();
+    } catch { return ""; }
+  }
+
+  public static XpcNodeInfo FindNodeFast(long hwnd, string name, int controlType, string prefix, int maxNodes, int maxDepth) {
+    EnsureUia();
+    object rootObj = null;
+    try { rootObj = _uia.ElementFromHandle((IntPtr)hwnd); } catch { return null; }
+    if (rootObj == null) return null;
+    int visited = 0;
+    return FindNodeRec((IXpcEl)rootObj, 0, maxDepth, maxNodes, ref visited, name, controlType, prefix);
+  }
+
+  static XpcNodeInfo FindNodeRec(IXpcEl el, int depth, int maxDepth, int maxNodes, ref int visited, string name, int controlType, string prefix) {
+    if (visited >= maxNodes || depth > maxDepth) return null;
+    object c = null;
+    try { c = _walker.GetFirstChildElement(el); } catch { return null; }
+    while (c != null && visited < maxNodes) {
+      visited++;
+      var ce = (IXpcEl)c;
+      int ct = 0;
+      try { ct = Convert.ToInt32(ce.GetCurrentPropertyValue(30003)); } catch {}
+      bool ctOk = (controlType < 0) || (ct == controlType);
+      if (ctOk) {
+        string n = "";
+        try { var nv = ce.GetCurrentPropertyValue(30005); n = nv == null ? "" : nv.ToString(); } catch {}
+        bool match = false;
+        if (!string.IsNullOrEmpty(name)) {
+          if (n == name) match = true;
+          else if (controlType == -2) {
+            try { var vv = ce.GetCurrentPropertyValue(30045); if (vv != null && vv.ToString() == name) match = true; } catch {}
+          }
+        } else if (!string.IsNullOrEmpty(prefix)) {
+          if (n.StartsWith(prefix)) match = true;
+        }
+        if (match) {
+          var info = ToInfo(ce);
+          if (info.Width > 0 && info.Height > 0) return info;
+        }
+      }
+      var found = FindNodeRec(ce, depth + 1, maxDepth, maxNodes, ref visited, name, controlType, prefix);
+      if (found != null) return found;
+      try { c = _walker.GetNextSiblingElement(c); } catch { break; }
+    }
+    return null;
   }
 
   static void WalkRec(IXpcEl el, int depth, int maxDepth, int maxNodes, List<XpcNodeInfo> list) {
@@ -261,67 +336,108 @@ try {
   function Invoke-KdocsAirScript {
     param([string]$Webhook, [string]$Token, $Argv)
     if ([string]::IsNullOrWhiteSpace($Webhook) -or [string]::IsNullOrWhiteSpace($Token)) {
-      return @{ ok = $false; error = '请先填写 Webhook 地址和脚本令牌 (AirScript-Token)' }
+      return @{ ok = $false; code = 'MISSING_CRED'; error = '请先填写 Webhook 地址和脚本令牌 (AirScript-Token)' }
     }
     $Webhook = $Webhook.Trim()
     $Token = $Token.Trim()
-    if ($Webhook -notmatch '^https://(www\.)?kdocs\.cn/api/v3/ide/file/') {
-      return @{ ok = $false; error = 'Webhook 地址格式不正确，必须以 https://www.kdocs.cn/api/v3/ide/file/ 开头' }
+    if ($Webhook -notmatch '^https://(www\.|365\.)?(kdocs\.cn|docs\.wps\.cn)/api/v3/ide/file/') {
+      return @{ ok = $false; code = 'BAD_WEBHOOK'; error = 'Webhook 地址格式不正确，必须以 https://www.kdocs.cn/api/v3/ide/file/ 开头' }
     }
     if ($Token -match '[^\x20-\x7E]') {
-      return @{ ok = $false; error = '脚本令牌里包含非英文字符，请重新纯文本复制一次' }
+      return @{ ok = $false; code = 'BAD_TOKEN'; error = '脚本令牌里包含非英文字符，请重新纯文本复制一次' }
     }
 
     $payloadObj = @{ Context = @{ argv = $Argv } }
     $bodyStr = $payloadObj | ConvertTo-Json -Depth 12 -Compress
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyStr)
 
-    $req = [System.Net.HttpWebRequest]::Create($Webhook)
-    $req.Method = 'POST'
-    $req.Timeout = 45000
-    $req.ReadWriteTimeout = 45000
-    $req.ContentType = 'application/json; charset=utf-8'
-    $req.Headers.Add('AirScript-Token', $Token)
-    $req.ContentLength = $bodyBytes.Length
-
-    $reqStream = $req.GetRequestStream()
-    $reqStream.Write($bodyBytes, 0, $bodyBytes.Length)
-    $reqStream.Close()
-
     $raw = ''
-    try {
-      $resp = $req.GetResponse()
+    $retryDelays = @(600, 1500)
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+      $req = [System.Net.HttpWebRequest]::Create($Webhook)
+      $req.Method = 'POST'
+      $req.Timeout = 45000
+      $req.ReadWriteTimeout = 45000
+      $req.ServicePoint.Expect100Continue = $false
+      $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+      $req.ContentType = 'application/json; charset=utf-8'
+      $req.Headers.Add('AirScript-Token', $Token)
+      $req.ContentLength = $bodyBytes.Length
+
+      $retryWaitMs = 0
+      $terminalResult = $null
       try {
-        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-        $raw = $reader.ReadToEnd()
-        $reader.Dispose()
-      } finally {
-        $resp.Close()
-      }
-    } catch [System.Net.WebException] {
-      $errResp = $_.Exception.Response
-      if ($errResp) {
-        $code = [int]$errResp.StatusCode
-        $errReader = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-        $detail = $errReader.ReadToEnd()
-        $errReader.Dispose()
-        $errResp.Close()
-        if ($code -eq 403) {
-          return @{ ok = $false; error = "金山文档拒绝请求 (403)：请检查 Webhook 地址和脚本令牌是否匹配且未过期 ($detail)" }
+        $reqStream = $req.GetRequestStream()
+        $reqStream.Write($bodyBytes, 0, $bodyBytes.Length)
+        $reqStream.Close()
+
+        $resp = $req.GetResponse()
+        try {
+          $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+          $raw = $reader.ReadToEnd()
+          $reader.Dispose()
+        } finally {
+          $resp.Close()
         }
-        return @{ ok = $false; error = "金山文档返回 HTTP ${code}：$detail" }
+        break
+      } catch [System.Net.WebException] {
+        $errResp = $_.Exception.Response
+        if ($errResp) {
+          $code = [int]$errResp.StatusCode
+          $errReader = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+          $detail = $errReader.ReadToEnd()
+          $errReader.Dispose()
+          $errResp.Close()
+          if ($code -eq 429) {
+            if ($attempt -lt $maxAttempts) {
+              $retryWaitMs = $retryDelays[$attempt - 1]
+            } else {
+              $terminalResult = @{ ok = $false; code = 'RATE_LIMIT'; error = "金山文档限流 (429)：请稍等几秒再试 ($detail)" }
+            }
+          } elseif ($code -ge 500 -and $code -le 599) {
+            if ($attempt -lt $maxAttempts) {
+              $retryWaitMs = $retryDelays[$attempt - 1]
+            } else {
+              $terminalResult = @{ ok = $false; code = 'SERVER_5XX'; error = "金山文档服务端异常 (HTTP ${code})：$detail" }
+            }
+          } elseif ($code -eq 403) {
+            $terminalResult = @{ ok = $false; code = 'AUTH_403'; error = "金山文档拒绝请求 (403)：请检查 Webhook 地址和脚本令牌是否匹配且未过期 ($detail)" }
+          } else {
+            $terminalResult = @{ ok = $false; code = "HTTP_${code}"; error = "金山文档返回 HTTP ${code}：$detail" }
+          }
+        } else {
+          if ($attempt -lt $maxAttempts) {
+            $retryWaitMs = $retryDelays[$attempt - 1]
+          } else {
+            $terminalResult = @{ ok = $false; code = 'NETWORK'; error = "连不上金山文档：$($_.Exception.Message)" }
+          }
+        }
+      } catch {
+        if ($attempt -lt $maxAttempts) {
+          $retryWaitMs = $retryDelays[$attempt - 1]
+        } else {
+          $terminalResult = @{ ok = $false; code = 'NETWORK'; error = "调用金山文档失败：$($_.Exception.Message)" }
+        }
       }
-      return @{ ok = $false; error = "连不上金山文档：$($_.Exception.Message)" }
+
+      if ($null -ne $terminalResult) {
+        return $terminalResult
+      }
+      if ($retryWaitMs -gt 0) {
+        Write-BridgeLog "Invoke-KdocsAirScript retry attempt=$($attempt + 1) wait=${retryWaitMs}ms"
+        Start-Sleep -Milliseconds $retryWaitMs
+      }
     }
 
     try {
       $parsed = $raw | ConvertFrom-Json
     } catch {
-      return @{ ok = $false; error = "金山文档返回的不是合法 JSON：$($raw.Substring(0, [Math]::Min(200, $raw.Length)))" }
+      return @{ ok = $false; code = 'BAD_JSON'; error = "金山文档返回的不是合法 JSON：$($raw.Substring(0, [Math]::Min(200, $raw.Length)))" }
     }
 
     if ($parsed.error) {
-      return @{ ok = $false; error = [string]$parsed.error }
+      return @{ ok = $false; code = 'SCRIPT_ERROR'; error = [string]$parsed.error }
     }
 
     $head = $null
@@ -338,16 +454,20 @@ try {
       }
       if (-not $argsText.StartsWith('OE:')) { continue }
       $jsonPart = $argsText.Substring(3)
-      $obj = $jsonPart | ConvertFrom-Json
-      if ($null -ne $obj.PSObject.Properties['part']) {
-        $parts[[int]$obj.part] = @($obj.rows)
-      } else {
-        $head = $obj
+      try {
+        $obj = $jsonPart | ConvertFrom-Json
+        if ($null -ne $obj.PSObject.Properties['part']) {
+          $parts[[int]$obj.part] = @($obj.rows)
+        } else {
+          $head = $obj
+        }
+      } catch {
+        Write-BridgeLog "Malformed OE log skipped: $($_.Exception.Message)"
       }
     }
 
     if ($null -eq $head -and $parts.Count -eq 0) {
-      return @{ ok = $false; error = 'AirScript 脚本没有返回 OE: 数据，请确认已完整粘贴模板并包含末尾 main()' }
+      return @{ ok = $false; code = 'NO_OE_DATA'; error = 'AirScript 脚本没有返回 OE: 数据，请确认已完整粘贴模板并包含末尾 main()' }
     }
     if ($null -eq $head) {
       $head = [PSCustomObject]@{ ok = $true }
@@ -538,10 +658,53 @@ try {
     $results = New-Object System.Collections.ArrayList
     foreach ($w in $tops) {
       if ($w.Name -match '^(任务栏|Program Manager|Windows 输入体验|搜索栏|设置|微信|WorkBuddy|双表核对)') { continue }
+      $procName = [XpcWinAuto]::GetWindowProcessName($w.Handle)
+      $isMin = [XpcWinAuto]::IsWindowMinimized($w.Handle)
+
+      if ($isMin) {
+        if ($procName -match '^(kdocs|wps|wpsoffice|et|金山文档)' -or $w.Name -match '金山文档|WPS云文档') {
+          [void]$results.Add([PSCustomObject]@{
+            handle = $w.Handle
+            tabName = ''
+            tabControlType = 50000
+            title = $w.Name
+            source = '金山文档（已最小化，点击自动还原）'
+            active = $false
+            minimized = $true
+          })
+        }
+        continue
+      }
+
       $nodes = [XpcWinAuto]::WalkWindow($w.Handle, 280, 9)
-      $kdocsDocs = @($nodes | Where-Object { $_.ControlType -eq 50030 -and $_.Value -match 'kdocs\.cn/l/' })
-      if ($kdocsDocs.Count -eq 0) { continue }
+      $kdocsDocs = @($nodes | Where-Object { $_.ControlType -eq 50030 -and $_.Value -match '(kdocs\.cn|docs\.wps\.cn)/(l|p|et|wo)/|kdocs\.cn/ksop/' })
       $isClient = @($nodes | Where-Object { $_.ControlType -eq 50030 -and $_.Value -match 'app\.asar|docs\.wps\.cn' }).Count -gt 0
+
+      if ($kdocsDocs.Count -eq 0) {
+        if ($procName -match '^(msedge|chrome|360se|360chrome|qqbrowser|firefox|browser)$') {
+          $browserTabs = @($nodes | Where-Object { $_.ControlType -eq 50019 -and $_.Name -match '金山文档|WPS云文档' -and $_.Width -gt 0 })
+          foreach ($bt in $browserTabs) {
+            [void]$results.Add([PSCustomObject]@{
+              handle = $w.Handle
+              tabName = $bt.Name
+              tabControlType = 50019
+              title = $bt.Name
+              source = '浏览器标签页'
+              active = $false
+              minimized = $false
+            })
+          }
+        }
+        continue
+      }
+
+      $docNode = $kdocsDocs | Select-Object -First 1
+      $activeFileId = ''
+      if ($docNode -and $docNode.Value -match '(?:kdocs\.cn|docs\.wps\.cn)/(?:l|p|et|wo)/([A-Za-z0-9_-]+)') {
+        $activeFileId = $Matches[1]
+      } elseif ($kdocsDocs.Count -gt 0 -and $kdocsDocs[0].Value -match 'origin=https?%3A%2F%2F(?:www\.|365\.)?(?:kdocs\.cn|docs\.wps\.cn)%2F(?:l|p|et|wo)%2F([A-Za-z0-9_-]+)') {
+        $activeFileId = $Matches[1]
+      }
 
       if ($isClient) {
         $homeBtn = $nodes | Where-Object { $_.ControlType -eq 50000 -and $_.Name -eq '首页' } | Select-Object -First 1
@@ -557,12 +720,16 @@ try {
           })
           if ($tabs.Count -gt 0) {
             foreach ($tb in $tabs) {
+              $isAct = ($tb.Name -eq $w.Name)
               [void]$results.Add([PSCustomObject]@{
                 handle = $w.Handle
                 tabName = $tb.Name
+                tabControlType = 50000
+                fileId = if ($isAct) { $activeFileId } else { '' }
                 title = $tb.Name
                 source = '金山文档客户端'
-                active = ($tb.Name -eq $w.Name)
+                active = $isAct
+                minimized = $false
               })
             }
             continue
@@ -570,14 +737,16 @@ try {
         }
       }
 
-      $docNode = $kdocsDocs | Select-Object -First 1
       $title = if ($docNode.Name) { $docNode.Name } else { $w.Name }
       [void]$results.Add([PSCustomObject]@{
         handle = $w.Handle
         tabName = ''
+        tabControlType = 50000
+        fileId = $activeFileId
         title = $title
         source = if ($isClient) { '金山文档客户端' } else { '浏览器网页版' }
         active = $true
+        minimized = $false
       })
     }
     return @{ ok = $true; windows = @($results) }
@@ -585,14 +754,7 @@ try {
 
   function Find-UiaNode {
     param([long]$Hwnd, [string]$Name, [int]$ControlType = -1, [string]$MatchPrefix = '')
-    $nodes = [XpcWinAuto]::WalkWindow($Hwnd, 500, 12)
-    foreach ($n in $nodes) {
-      if ($ControlType -ge 0 -and $n.ControlType -ne $ControlType) { continue }
-      if ($Name -and $n.Name -ne $Name) { continue }
-      if ($MatchPrefix -and -not $n.Name.StartsWith($MatchPrefix)) { continue }
-      if ($n.Width -gt 0 -and $n.Height -gt 0) { return $n }
-    }
-    return $null
+    return [XpcWinAuto]::FindNodeFast($Hwnd, $Name, $ControlType, $MatchPrefix, 500, 12)
   }
 
   function Wait-UiaNode {
@@ -601,7 +763,7 @@ try {
     while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
       $found = Find-UiaNode -Hwnd $Hwnd -Name $Name -ControlType $ControlType -MatchPrefix $MatchPrefix
       if ($found) { return $found }
-      Start-Sleep -Milliseconds 180
+      Start-Sleep -Milliseconds 80
     }
     return $null
   }
@@ -631,31 +793,38 @@ try {
     $tabName = [string]$Payload.tabName
     $scriptText = [string]$Payload.scriptText
     $existingToken = [string]$Payload.existingToken
+    $forceUpdate = [bool]$Payload.forceUpdateScript
+    $tabControlType = if ($Payload.tabControlType) { [int]$Payload.tabControlType } else { 50000 }
     if ($hwnd -le 0) {
       return @{ ok = $false; error = '请先选择一个已打开的金山文档窗口' }
     }
 
-    Write-BridgeLog "auto-connect start: hwnd=$hwnd tab=$tabName"
+    Write-BridgeLog "auto-connect start: hwnd=$hwnd tab=$tabName forceUpdate=$forceUpdate"
     $prevFg = [XpcWinAuto]::GetForegroundHandle()
     $backupClip = Get-ClipboardTextSafe
     try {
       [XpcWinAuto]::EnsureDpi()
       [XpcWinAuto]::FocusWindow($hwnd)
-      Start-Sleep -Milliseconds 350
+      Start-Sleep -Milliseconds 150
       $dpi = [XpcWinAuto]::GetWindowDpiScale($hwnd)
 
       if ($tabName) {
-        $tabNode = Find-UiaNode -Hwnd $hwnd -Name $tabName -ControlType 50000
-        if ($tabNode) {
-          Click-UiaNode $tabNode
-          Start-Sleep -Milliseconds 700
+        $curTitle = [XpcWinAuto]::GetWindowTitle($hwnd)
+        if ($curTitle -ne $tabName) {
+          $tabNode = Find-UiaNode -Hwnd $hwnd -Name $tabName -ControlType $tabControlType
+          if (-not $tabNode) {
+            $tabNode = Find-UiaNode -Hwnd $hwnd -Name $tabName -ControlType -1
+          }
+          if ($tabNode) {
+            Click-UiaNode $tabNode
+            Start-Sleep -Milliseconds 350
+          }
         }
       }
 
       # Check whether pair-check or 创建脚本 is already visible on the active tab
-      $preNodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
-      $existingPair = $preNodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
-      $createBtn = $preNodes | Where-Object { $_.Name -eq '创建脚本' -and $_.ControlType -eq 50000 -and $_.Width -gt 0 } | Select-Object -First 1
+      $existingPair = Find-UiaNode -Hwnd $hwnd -Name 'pair-check' -ControlType -2
+      $createBtn = if (-not $existingPair) { Find-UiaNode -Hwnd $hwnd -Name '创建脚本' -ControlType 50000 } else { $null }
 
       if (-not $existingPair -and -not $createBtn) {
         # 1. 打开 效率 -> 高级开发 -> AirScript脚本编辑器
@@ -665,7 +834,7 @@ try {
           return @{ ok = $false; error = '没找到「效率」菜单，请确认当前打开的是金山文档表格（不是微信小程序或首页列表）' }
         }
         Click-UiaNode $effBtn
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 180
 
         $advBtn = Wait-UiaNode -Hwnd $hwnd -Name '高级开发' -ControlType 50000 -TimeoutMs 2500
         if (-not $advBtn) {
@@ -673,7 +842,7 @@ try {
           return @{ ok = $false; error = '点击「效率」后未找到「高级开发」按钮' }
         }
         Click-UiaNode $advBtn
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 180
 
         $airBtn = Wait-UiaNode -Hwnd $hwnd -Name 'AirScript脚本编辑器' -TimeoutMs 2500
         if (-not $airBtn) {
@@ -685,11 +854,11 @@ try {
         # 等待脚本编辑器加载
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         while ($sw.ElapsedMilliseconds -lt 6000) {
-          $nodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
-          $existingPair = $nodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
-          $createBtn = $nodes | Where-Object { $_.Name -eq '创建脚本' -and $_.ControlType -eq 50000 -and $_.Width -gt 0 } | Select-Object -First 1
-          if ($existingPair -or $createBtn) { break }
-          Start-Sleep -Milliseconds 220
+          $existingPair = Find-UiaNode -Hwnd $hwnd -Name 'pair-check' -ControlType -2
+          if ($existingPair) { break }
+          $createBtn = Find-UiaNode -Hwnd $hwnd -Name '创建脚本' -ControlType 50000
+          if ($createBtn) { break }
+          Start-Sleep -Milliseconds 100
         }
       }
 
@@ -706,37 +875,52 @@ try {
           return @{ ok = $false; error = '未找到「文档共享脚本」选项（可能当前账号没有该文档的编辑权限）' }
         }
         Click-UiaNode $sharedItem
-        Start-Sleep -Milliseconds 800
+        Start-Sleep -Milliseconds 450
 
         $nameBox = Wait-UiaNode -Hwnd $hwnd -Name '新建脚本' -ControlType 50004 -TimeoutMs 2500
         if ($nameBox) {
           Click-UiaNode $nameBox
-          Start-Sleep -Milliseconds 120
+          Start-Sleep -Milliseconds 80
         }
         Set-ClipboardTextSafe 'pair-check'
         [XpcWinAuto]::SendKeysText('^a')
-        Start-Sleep -Milliseconds 80
+        Start-Sleep -Milliseconds 60
         [XpcWinAuto]::SendKeysText('^v')
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 80
         [XpcWinAuto]::SendKeysText('{ENTER}')
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 250
 
         $editor = Wait-UiaNode -Hwnd $hwnd -MatchPrefix '编辑器内容' -TimeoutMs 3000
         if (-not $editor) {
           return @{ ok = $false; error = '未定位到 AirScript 代码编辑器区域' }
         }
         Click-UiaNode $editor
-        Start-Sleep -Milliseconds 180
+        Start-Sleep -Milliseconds 120
         Set-ClipboardTextSafe $scriptText
         [XpcWinAuto]::SendKeysText('^a')
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 80
         [XpcWinAuto]::SendKeysText('^v')
-        Start-Sleep -Milliseconds 280
+        Start-Sleep -Milliseconds 180
         [XpcWinAuto]::SendKeysText('^s')
-        Start-Sleep -Milliseconds 1600
+        Start-Sleep -Milliseconds 1000
       } else {
         Click-UiaNode $existingPair
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 180
+        if ($forceUpdate -and -not [string]::IsNullOrWhiteSpace($scriptText)) {
+          $editor = Wait-UiaNode -Hwnd $hwnd -MatchPrefix '编辑器内容' -TimeoutMs 3000
+          if ($editor) {
+            Click-UiaNode $editor
+            Start-Sleep -Milliseconds 120
+            Set-ClipboardTextSafe $scriptText
+            [XpcWinAuto]::SendKeysText('^a')
+            Start-Sleep -Milliseconds 80
+            [XpcWinAuto]::SendKeysText('^v')
+            Start-Sleep -Milliseconds 180
+            [XpcWinAuto]::SendKeysText('^s')
+            Start-Sleep -Milliseconds 1000
+            Write-BridgeLog "auto-connect upgraded pair-check script on tab=$tabName"
+          }
+        }
       }
 
       # 2. 找到 pair-check 并点击右侧 "..." -> "复制脚本webhook"
@@ -745,9 +929,13 @@ try {
       if (-not $pairNode) {
         return @{ ok = $false; error = '未能在脚本列表中定位到 pair-check' }
       }
+      $pairCx = [int]($pairNode.Left + ($pairNode.Width / 2))
       $pairCy = [int]($pairNode.Top + ($pairNode.Height / 2))
-      # 优先找同行里的 "..." 节点；找不到则用相对坐标（pair-check 卡片右侧）
-      $dotsNode = $nodes | Where-Object {
+      # 悬停以唤出右侧 "..." 菜单按钮
+      [XpcWinAuto]::MoveCursor($pairCx, $pairCy)
+      Start-Sleep -Milliseconds 180
+      $nodesAfterHover = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
+      $dotsNode = $nodesAfterHover | Where-Object {
         ($_.Name -eq '...' -or $_.Name -eq '···' -or $_.Name -eq '更多') -and
         $_.Width -gt 0 -and
         ([Math]::Abs(($_.Top + ($_.Height / 2)) - $pairCy) -le 24)
@@ -766,9 +954,9 @@ try {
       }
       Set-ClipboardTextSafe ''
       Click-UiaNode $copyWhItem
-      Start-Sleep -Milliseconds 350
+      Start-Sleep -Milliseconds 200
       $webhook = (Get-ClipboardTextSafe).Trim()
-      if ($webhook -notmatch '^https://(www\.)?kdocs\.cn/api/v3/ide/file/') {
+      if ($webhook -notmatch '^https://(www\.|365\.)?(kdocs\.cn|docs\.wps\.cn)/api/v3/ide/file/') {
         return @{ ok = $false; error = "未能获取到有效的 Webhook 地址（剪贴板内容：$webhook）" }
       }
 
@@ -822,10 +1010,10 @@ try {
       $scriptDoc = Find-UiaNode -Hwnd $hwnd -Name '金山文档-script' -ControlType 50030
       if ($scriptDoc) {
         $closeX = [int]($scriptDoc.Left + $scriptDoc.Width - [Math]::Round(24 * $dpi))
-        $closeY = [int]($scriptDoc.Top - [Math]::Round(88 * $dpi))
+        $closeY = [int]($scriptDoc.Top - [Math]::Round(39 * $dpi))
         if ($closeY -gt 0) {
           [XpcWinAuto]::ClickAt($closeX, $closeY)
-          Start-Sleep -Milliseconds 200
+          Start-Sleep -Milliseconds 150
         }
       }
 
