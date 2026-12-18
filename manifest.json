@@ -1,8 +1,8 @@
 {
-  "version": "2.0.1",
+  "version": "2.0.2",
   "released_at": "2026-12-18",
-  "notes": "测试自动更新：更新左上角品牌图标与配色",
+  "notes": "测试自动更新：修复更新器并切换绿色图标（v2.0.2）",
   "file": "index.html",
   "size": 9588877,
-  "sha256": "79941f39e73668a6d2d29bdd41b989915ea569a839dac538be77beacfb124425"
+  "sha256": "cf263db090bfc36151e9df9f2d704bb9d4f9fe60b80d08300126be4d16cc5bb9"
 }
