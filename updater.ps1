@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.3.2'
+$LocalUpdaterVersion = '2.4.0'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -58,7 +58,23 @@ function Compare-SemVer {
   return 0
 }
 
-function function Load-UpdaterConfig {
+function Ensure-ProtocolRegistered {
+  try {
+    $baseKey = 'HKCU:\Software\Classes\xlsxpaircheck'
+    $cmdKey = "$baseKey\shell\open\command"
+    $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $expectedCmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfPath`" -CheckUpdate"
+    $curCmd = if (Test-Path $cmdKey) { (Get-ItemProperty -Path $cmdKey -Name '(default)' -ErrorAction SilentlyContinue).'(default)' } else { '' }
+    if ($curCmd -ne $expectedCmd) {
+      New-Item -Path $cmdKey -Force | Out-Null
+      Set-ItemProperty -Path $baseKey -Name '(default)' -Value 'URL:XlsxPairCheck Protocol'
+      New-ItemProperty -Path $baseKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+      Set-ItemProperty -Path $cmdKey -Name '(default)' -Value $expectedCmd
+    }
+  } catch {}
+}
+
+function Load-UpdaterConfig {
   $fallback = [PSCustomObject]@{
     appName = '双表核对'
     installDirName = 'XlsxPairCheck'
@@ -86,22 +102,6 @@ function function Load-UpdaterConfig {
     Write-Log "读取 config.json 失败，使用内置兜底源: $($_.Exception.Message)"
   }
   return $fallback
-}
-
-Ensure-ProtocolRegistered {
-  try {
-    $baseKey = 'HKCU:\Software\Classes\xlsxpaircheck'
-    $cmdKey = "$baseKey\shell\open\command"
-    $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $expectedCmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfPath`" -CheckUpdate"
-    $curCmd = if (Test-Path $cmdKey) { (Get-ItemProperty -Path $cmdKey -Name '(default)' -ErrorAction SilentlyContinue).'(default)' } else { '' }
-    if ($curCmd -ne $expectedCmd) {
-      New-Item -Path $cmdKey -Force | Out-Null
-      Set-ItemProperty -Path $baseKey -Name '(default)' -Value 'URL:XlsxPairCheck Protocol'
-      New-ItemProperty -Path $baseKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
-      Set-ItemProperty -Path $cmdKey -Name '(default)' -Value $expectedCmd
-    }
-  } catch {}
 }
 
 function Find-Browser {
@@ -225,6 +225,15 @@ function Download-VerifiedAsset {
   return $null
 }
 
+function Pump-Ui {
+  try {
+    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+      [Action]{},
+      [System.Windows.Threading.DispatcherPriority]::Background
+    )
+  } catch {}
+}
+
 function Check-MirrorsParallel {
   param($Config, [int]$TimeoutSec, [scriptblock]$OnTick)
   $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -328,113 +337,252 @@ function Sync-ConfigAndUpdater {
 }
 
 function Create-UpdateDialog {
-  Add-Type -AssemblyName System.Windows.Forms
-  Add-Type -AssemblyName System.Drawing
-  [System.Windows.Forms.Application]::EnableVisualStyles()
+  Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
-  $form = New-Object System.Windows.Forms.Form
-  $form.Text = '双表核对 · 检查更新'
-  $form.Size = New-Object System.Drawing.Size(470, 320)
-  $form.StartPosition = 'CenterScreen'
-  $form.FormBorderStyle = 'FixedDialog'
-  $form.MaximizeBox = $false
-  $form.MinimizeBox = $false
-  $form.TopMost = $true
-  $form.BackColor = [System.Drawing.Color]::White
-  $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+  [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="双表核对 · 检查更新" Width="500" SizeToContent="Height"
+        WindowStartupLocation="CenterScreen" WindowStyle="None"
+        AllowsTransparency="True" Background="Transparent" Topmost="True"
+        FontFamily="Microsoft YaHei UI, PingFang SC, Segoe UI">
+  <Window.Resources>
+    <Style x:Key="ModernProgress" TargetType="ProgressBar">
+      <Setter Property="Height" Value="8"/>
+      <Setter Property="Background" Value="#E2E8F0"/>
+      <Setter Property="Foreground">
+        <Setter.Value>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#F59E0B" Offset="0"/>
+            <GradientStop Color="#D97706" Offset="1"/>
+          </LinearGradientBrush>
+        </Setter.Value>
+      </Setter>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ProgressBar">
+            <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
+              <Border Background="{TemplateBinding Background}" CornerRadius="4"/>
+              <Border CornerRadius="4" ClipToBounds="True">
+                <Grid x:Name="PART_Track">
+                  <Border x:Name="PART_Indicator" HorizontalAlignment="Left" CornerRadius="4" Background="{TemplateBinding Foreground}"/>
+                </Grid>
+              </Border>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsIndeterminate" Value="True">
+                <Setter TargetName="PART_Indicator" Property="Width" Value="130"/>
+                <Trigger.EnterActions>
+                  <BeginStoryboard x:Name="IndetAnim">
+                    <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                      <ThicknessAnimation Storyboard.TargetName="PART_Indicator"
+                        Storyboard.TargetProperty="Margin"
+                        From="-30,0,0,0" To="330,0,0,0" Duration="0:0:0.9"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <StopStoryboard BeginStoryboardName="IndetAnim"/>
+                </Trigger.ExitActions>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="PrimaryBtn" TargetType="Button">
+      <Setter Property="Background" Value="#0F172A"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="18,0"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9" SnapsToDevicePixels="True">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#1E293B"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Bd" Property="Background" Value="#CBD5E1"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="GhostBtn" TargetType="Button">
+      <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="Foreground" Value="#475569"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="Medium"/>
+      <Setter Property="Padding" Value="16,0"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="9" SnapsToDevicePixels="True">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#F8FAFC"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#94A3B8"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="CloseBtn" TargetType="Button">
+      <Setter Property="Width" Value="28"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="15"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="14">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#F1F5F9"/>
+                <Setter Property="Foreground" Value="#0F172A"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+
+  <Border Margin="18" Background="#FFFFFF" CornerRadius="16" BorderBrush="#E2E8F0" BorderThickness="1">
+    <Border.Effect>
+      <DropShadowEffect BlurRadius="22" ShadowDepth="6" Direction="270" Opacity="0.18" Color="#0F172A"/>
+    </Border.Effect>
+    <StackPanel>
+      <!-- Draggable Header -->
+      <Border x:Name="DragBar" Background="#FAFBFC" CornerRadius="16,16,0,0" BorderBrush="#F1F5F9" BorderThickness="0,0,0,1" Padding="20,15">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+
+          <!-- Option 1 Amber Dual-Sheet Brand Icon -->
+          <Border Grid.Column="0" Width="36" Height="36" CornerRadius="10" Margin="0,0,12,0">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#F59E0B" Offset="0"/>
+                <GradientStop Color="#D97706" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.Background>
+            <Canvas Width="24" Height="24">
+              <Rectangle Canvas.Left="3" Canvas.Top="4" Width="8" Height="16" RadiusX="1.6" RadiusY="1.6" Stroke="#FFFFFF" StrokeThickness="1.8"/>
+              <Rectangle Canvas.Left="13" Canvas.Top="4" Width="8" Height="16" RadiusX="1.6" RadiusY="1.6" Stroke="#FFFFFF" StrokeThickness="1.8"/>
+              <Rectangle Canvas.Left="4.6" Canvas.Top="10.2" Width="4.8" Height="2.6" RadiusX="0.6" RadiusY="0.6" Fill="#FEF08A"/>
+              <Rectangle Canvas.Left="14.6" Canvas.Top="10.2" Width="4.8" Height="2.6" RadiusX="0.6" RadiusY="0.6" Fill="#FEF08A"/>
+              <Line X1="5" Y1="7.5" X2="9" Y2="7.5" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              <Line X1="15" Y1="7.5" X2="19" Y2="7.5" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              <Line X1="5" Y1="16" X2="9" Y2="16" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              <Line X1="15" Y1="16" X2="19" Y2="16" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+            </Canvas>
+          </Border>
+
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <TextBlock x:Name="TxtTitle" Text="双表核对 · 软件更新" FontSize="15" FontWeight="Bold" Foreground="#0F172A"/>
+            <TextBlock x:Name="TxtSub" Text="智能比对与一键标黄工具" FontSize="11.5" Foreground="#64748B" Margin="0,2,0,0"/>
+          </StackPanel>
+
+          <Border Grid.Column="2" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="12" Padding="10,4" VerticalAlignment="Center" Margin="0,0,8,0">
+            <TextBlock x:Name="TxtVerPill" Text="检查中" FontSize="11.5" FontWeight="SemiBold" Foreground="#B45309"/>
+          </Border>
+
+          <Button x:Name="BtnClose" Grid.Column="3" Style="{StaticResource CloseBtn}" Content="×" VerticalAlignment="Center"/>
+        </Grid>
+      </Border>
+
+      <!-- Body -->
+      <StackPanel Margin="22,18,22,20">
+        <Grid Margin="0,0,0,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock x:Name="TxtStatus" Grid.Column="0" Text="正在并发检测更新源…" FontSize="13.5" FontWeight="SemiBold" Foreground="#1E293B" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="TxtPct" Grid.Column="1" Text="" FontSize="12.5" FontWeight="SemiBold" Foreground="#D97706" Margin="10,0,0,0"/>
+        </Grid>
+
+        <ProgressBar x:Name="Prog" Style="{StaticResource ModernProgress}" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,14"/>
+
+        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="10" Padding="14,12" Height="116" Margin="0,0,0,16">
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <TextBlock x:Name="TxtNotes" Text="正在对比远程版本清单，请稍候…" FontSize="12.5" Foreground="#334155" TextWrapping="Wrap" LineHeight="20"/>
+          </ScrollViewer>
+        </Border>
+
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock x:Name="TxtHint" Grid.Column="0" Text="本地数据不上传服务器" FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center"/>
+          <Button x:Name="BtnCancel" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="取消" Margin="0,0,10,0"/>
+          <Button x:Name="BtnUpdate" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Content="立即更新" Visibility="Collapsed"/>
+        </Grid>
+      </StackPanel>
+    </StackPanel>
+  </Border>
+</Window>
+"@
+
+  $reader = New-Object System.Xml.XmlNodeReader $xaml
+  $win = [System.Windows.Markup.XamlReader]::Load($reader)
   $icoLocal = Join-Path $AppRoot 'app.ico'
   if (Test-Path $icoLocal) {
-    try { $form.Icon = New-Object System.Drawing.Icon($icoLocal) } catch {}
+    try { $win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]::new($icoLocal)) } catch {}
   }
 
-  $lblTitle = New-Object System.Windows.Forms.Label
-  $lblTitle.Text = '双表核对 · 版本更新'
-  $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
-  $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(20, 37, 59)
-  $lblTitle.Location = New-Object System.Drawing.Point(20, 16)
-  $lblTitle.Size = New-Object System.Drawing.Size(420, 26)
-  $form.Controls.Add($lblTitle)
-
-  $lblStatus = New-Object System.Windows.Forms.Label
-  $lblStatus.Text = '正在检查更新…'
-  $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
-  $lblStatus.Location = New-Object System.Drawing.Point(20, 48)
-  $lblStatus.Size = New-Object System.Drawing.Size(420, 22)
-  $form.Controls.Add($lblStatus)
-
-  $txtNotes = New-Object System.Windows.Forms.TextBox
-  $txtNotes.Multiline = $true
-  $txtNotes.ReadOnly = $true
-  $txtNotes.ScrollBars = 'Vertical'
-  $txtNotes.BackColor = [System.Drawing.Color]::FromArgb(247, 249, 252)
-  $txtNotes.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
-  $txtNotes.BorderStyle = 'FixedSingle'
-  $txtNotes.Location = New-Object System.Drawing.Point(20, 78)
-  $txtNotes.Size = New-Object System.Drawing.Size(416, 114)
-  $form.Controls.Add($txtNotes)
-
-  $prog = New-Object System.Windows.Forms.ProgressBar
-  $prog.Location = New-Object System.Drawing.Point(20, 204)
-  $prog.Size = New-Object System.Drawing.Size(416, 20)
-  $prog.Style = 'Continuous'
-  $form.Controls.Add($prog)
-
-  $btnUpdate = New-Object System.Windows.Forms.Button
-  $btnUpdate.Text = '立即更新'
-  $btnUpdate.Location = New-Object System.Drawing.Point(236, 236)
-  $btnUpdate.Size = New-Object System.Drawing.Size(96, 32)
-  $btnUpdate.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
-  $btnUpdate.ForeColor = [System.Drawing.Color]::White
-  $btnUpdate.FlatStyle = 'Flat'
-  $btnUpdate.Visible = $false
-  $form.Controls.Add($btnUpdate)
-
-  $btnCancel = New-Object System.Windows.Forms.Button
-  $btnCancel.Text = '取消'
-  $btnCancel.Location = New-Object System.Drawing.Point(340, 236)
-  $btnCancel.Size = New-Object System.Drawing.Size(96, 32)
-  $btnCancel.FlatStyle = 'Flat'
-  $form.Controls.Add($btnCancel)
+  $dragBar = $win.FindName('DragBar')
+  if ($dragBar) {
+    $dragBar.Add_MouseLeftButtonDown({ try { $win.DragMove() } catch {} })
+  }
 
   return @{
-    Form = $form
-    Title = $lblTitle
-    Status = $lblStatus
-    Notes = $txtNotes
-    Prog = $prog
-    BtnUpdate = $btnUpdate
-    BtnCancel = $btnCancel
+    Window = $win
+    Title = $win.FindName('TxtTitle')
+    Sub = $win.FindName('TxtSub')
+    VerPill = $win.FindName('TxtVerPill')
+    Status = $win.FindName('TxtStatus')
+    Pct = $win.FindName('TxtPct')
+    Notes = $win.FindName('TxtNotes')
+    Hint = $win.FindName('TxtHint')
+    Prog = $win.FindName('Prog')
+    BtnUpdate = $win.FindName('BtnUpdate')
+    BtnCancel = $win.FindName('BtnCancel')
+    BtnClose = $win.FindName('BtnClose')
   }
-}
-
-function Load-UpdaterConfig {
-  $fallback = [PSCustomObject]@{
-    appName = '双表核对'
-    installDirName = 'XlsxPairCheck'
-    configVersion = '0.0.0'
-    timeoutSec = 6
-    downloadTimeoutSec = 60
-    keepVersions = 3
-    mirrors = @(
-      'https://gh-proxy.com/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
-      'https://jsd.onmicrosoft.cn/gh/Gashen0/xlsx-pair-check@main',
-      'https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://fastly.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://gcore.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://gashen0.github.io/xlsx-pair-check'
-    )
-  }
-  try {
-    if (Test-Path $ConfigPath) {
-      $loaded = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
-      if ($loaded -and $loaded.mirrors -and $loaded.mirrors.Count -gt 0) {
-        return $loaded
-      }
-    }
-  } catch {
-    Write-Log "读取 config.json 失败，使用内置兜底源: $($_.Exception.Message)"
-  }
-  return $fallback
 }
 
 Ensure-ProtocolRegistered
@@ -482,43 +630,54 @@ try {
   $script:Cancelled = $false
   $script:IsDownloading = $false
 
-  if ($CheckUpdate -or -not $localHtml -or -not (Test-Path $localHtml)) {
-    # Interactive mode: show dialog immediately while checking mirrors
-    $ui = Create-UpdateDialog
-    $ui.Status.Text = "正在并发检测 $($config.mirrors.Count) 个国内更新源…"
-    $ui.Notes.Text = "当前本地版本：v$($state.current)`r`n正在对比远程版本清单，请稍候…"
-    $ui.Prog.Style = 'Marquee'
-    $ui.Prog.MarqueeAnimationSpeed = 25
-    $ui.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
-    $ui.BtnCancel.Add_Click({ if (-not $script:IsDownloading) { $script:Cancelled = $true; $ui.Form.Close() } })
-    $ui.Form.Add_FormClosing({
+  $wireDialogEvents = {
+    param($dlg)
+    $dlg.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
+    $closeHandler = {
+      if ($script:IsDownloading) { return }
+      $script:Cancelled = $true
+      $dlg.Window.Close()
+    }
+    $dlg.BtnCancel.Add_Click($closeHandler)
+    $dlg.BtnClose.Add_Click($closeHandler)
+    $dlg.Window.Add_Closing({
       if ($script:IsDownloading) { $_.Cancel = $true; return }
       if (-not $script:WantUpdate) { $script:Cancelled = $true }
     })
-    $ui.Form.Show()
-    [System.Windows.Forms.Application]::DoEvents()
+  }
+
+  if ($CheckUpdate -or -not $localHtml -or -not (Test-Path $localHtml)) {
+    $ui = Create-UpdateDialog
+    & $wireDialogEvents $ui
+    $ui.VerPill.Text = if ($state.current) { "当前 v$($state.current)" } else { '首次拉取' }
+    $ui.Status.Text = "正在并发检测 $($config.mirrors.Count) 个国内更新源…"
+    $ui.Notes.Text = "当前本地版本：v$($state.current)`n正在对比远程版本清单，请稍候…"
+    $ui.Prog.IsIndeterminate = $true
+    $ui.Window.Show()
+    Pump-Ui
 
     Write-Log "手动检查更新，当前本地版本: v$($state.current)"
     $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick {
-      [System.Windows.Forms.Application]::DoEvents()
-      return (-not $script:Cancelled -and $ui.Form.Visible)
+      Pump-Ui
+      return (-not $script:Cancelled -and $ui.Window.IsVisible)
     }
     if ($null -eq $candidates) { exit 0 }
-    $ui.Prog.Style = 'Continuous'
+    $ui.Prog.IsIndeterminate = $false
   } else {
-    # Silent background mode after instant launch: zero UI unless a newer version is actually found
     Write-Log "启动后台静默检查更新，当前本地版本: v$($state.current)"
     $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick $null
   }
 
   if (-not $candidates -or $candidates.Count -eq 0) {
     if ($ui) {
+      $ui.Prog.IsIndeterminate = $false
       $ui.Prog.Value = 0
-      $ui.Status.Text = "暂时连不上更新服务器（本地 v$($state.current) 仍可正常使用）"
-      $ui.Notes.Text = '请确认网络连接后重试，或直接关闭此窗口继续使用当前本地版本。'
-      $ui.BtnCancel.Text = '关闭'
-      while ($ui.Form.Visible -and -not $script:Cancelled) {
-        [System.Windows.Forms.Application]::DoEvents()
+      $ui.VerPill.Text = '离线模式'
+      $ui.Status.Text = "暂时连不上更新服务器（本地 v$($state.current) 可继续使用）"
+      $ui.Notes.Text = '请确认网络连接后重试，或点击「关闭」继续使用当前本地版本。'
+      $ui.BtnCancel.Content = '关闭'
+      while ($ui.Window.IsVisible -and -not $script:Cancelled) {
+        Pump-Ui
         Start-Sleep -Milliseconds 40
       }
     }
@@ -534,7 +693,6 @@ try {
   $bestTag = if ($bestManifest.tag) { [string]$bestManifest.tag } else { '' }
   $downloadMirrors = Build-DownloadMirrors -Candidates $candidates -Config $config -BestVer $bestVer -BestTag $bestTag
 
-  # Always sync config.json & updater.ps1 even if app version hasn't changed
   Sync-ConfigAndUpdater -BestManifest $bestManifest -DownloadMirrors $downloadMirrors -BestTag $bestTag `
     -ConfigRef ([ref]$config) -DownloadTimeoutSec $downloadTimeoutSec -SkipSelf ([bool]$SkipSelfUpdate)
 
@@ -543,59 +701,60 @@ try {
   if (-not $needUpdate) {
     Write-Log "检查完成：当前已是最新版本 v$($state.current)"
     if ($ui) {
+      $ui.Prog.IsIndeterminate = $false
       $ui.Prog.Value = 100
+      $ui.Pct.Text = '已是最新'
+      $ui.VerPill.Text = "v$($state.current)"
       $ui.Status.Text = "当前已是最新版本 v$($state.current)"
       $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '当前版本为最新稳定版。' }
-      $ui.Notes.Text = "当前版本：v$($state.current)`r`n最新说明：$noteStr"
-      $ui.BtnCancel.Text = '关闭'
-      while ($ui.Form.Visible -and -not $script:Cancelled) {
-        [System.Windows.Forms.Application]::DoEvents()
+      $ui.Notes.Text = "当前版本：v$($state.current)`n`n版本说明：`n$noteStr"
+      $ui.BtnCancel.Content = '关闭'
+      while ($ui.Window.IsVisible -and -not $script:Cancelled) {
+        Pump-Ui
         Start-Sleep -Milliseconds 40
       }
     }
     exit 0
   }
 
-  # Newer version available: create dialog now if we were in silent background mode
   if (-not $ui) {
     Start-Sleep -Milliseconds 800
     $ui = Create-UpdateDialog
-    $ui.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
-    $ui.BtnCancel.Add_Click({ if (-not $script:IsDownloading) { $script:Cancelled = $true; $ui.Form.Close() } })
-    $ui.Form.Add_FormClosing({
-      if ($script:IsDownloading) { $_.Cancel = $true; return }
-      if (-not $script:WantUpdate) { $script:Cancelled = $true }
-    })
-    $ui.Form.Show()
-    $ui.Form.Activate()
-    [System.Windows.Forms.Application]::DoEvents()
+    & $wireDialogEvents $ui
+    $ui.Window.Show()
+    $ui.Window.Activate() | Out-Null
+    Pump-Ui
   }
 
-  $ui.Prog.Style = 'Continuous'
+  $ui.Prog.IsIndeterminate = $false
   $ui.Prog.Value = 0
+  $ui.Pct.Text = ''
   $sizeMb = if ($bestManifest.size) { [Math]::Round(([double]$bestManifest.size) / 1MB, 1) } else { 9.5 }
   $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '性能优化与体验改进' }
-  $ui.Status.Text = "发现新版本 v$bestVer（当前 v$($state.current) · 约 ${sizeMb} MB）"
-  $ui.Notes.Text = "【更新内容】`r`n$noteStr`r`n`r`n更新完成后会自动清理并卸载老版本；如暂时不想更新，可点「暂不更新」继续使用旧版。"
-  $ui.BtnUpdate.Visible = $true
-  $ui.BtnUpdate.Enabled = $true
-  $ui.BtnCancel.Text = '暂不更新'
+  $ui.VerPill.Text = if ($state.current) { "v$($state.current) -> v$bestVer" } else { "v$bestVer" }
+  $ui.Status.Text = "发现新版本 v$bestVer（约 ${sizeMb} MB）"
+  $ui.Notes.Text = "本次更新内容：`n$noteStr`n`n更新完成后会自动清理老版本；如需继续使用当前版本，可点击「暂不更新」。"
+  $ui.BtnUpdate.Visibility = [System.Windows.Visibility]::Visible
+  $ui.BtnUpdate.IsEnabled = $true
+  $ui.BtnCancel.Content = '暂不更新'
 
-  while ($ui.Form.Visible -and -not $script:WantUpdate -and -not $script:Cancelled) {
-    [System.Windows.Forms.Application]::DoEvents()
+  while ($ui.Window.IsVisible -and -not $script:WantUpdate -and -not $script:Cancelled) {
+    Pump-Ui
     Start-Sleep -Milliseconds 40
   }
 
-  if ($script:Cancelled -or -not $script:WantUpdate -or -not $ui.Form.Visible) {
+  if ($script:Cancelled -or -not $script:WantUpdate -or -not $ui.Window.IsVisible) {
     Write-Log "用户选择暂不更新，保留本地 v$($state.current)"
     exit 0
   }
 
   $script:IsDownloading = $true
-  $ui.BtnUpdate.Enabled = $false
-  $ui.BtnCancel.Enabled = $false
-  $ui.Status.Text = "正在准备下载 v$bestVer…"
-  [System.Windows.Forms.Application]::DoEvents()
+  $ui.BtnUpdate.IsEnabled = $false
+  $ui.BtnCancel.IsEnabled = $false
+  $ui.BtnClose.IsEnabled = $false
+  $ui.Status.Text = "正在连接国内加速源准备下载 v$bestVer…"
+  $ui.Pct.Text = '0%'
+  Pump-Ui
 
   $relFile = if ($bestManifest.file) { [string]$bestManifest.file } else { 'index.html' }
   $targetDir = Join-Path $VersionsDir $bestVer
@@ -607,11 +766,13 @@ try {
       if ($total -gt 0) {
         $pct = [Math]::Min(100, [int](($done * 100) / $total))
         $ui.Prog.Value = $pct
-        $ui.Status.Text = "正在下载新版本 v$bestVer... $pct%（${mb} / ${sizeMb} MB）"
+        $ui.Pct.Text = "$pct% · ${mb} MB"
+        $ui.Status.Text = "正在下载新版本 v$bestVer…"
       } else {
-        $ui.Status.Text = "正在下载新版本 v$bestVer... 已下载 ${mb} MB"
+        $ui.Pct.Text = "${mb} MB"
+        $ui.Status.Text = "正在下载新版本 v$bestVer…"
       }
-      [System.Windows.Forms.Application]::DoEvents()
+      Pump-Ui
     } catch {}
   }
 
@@ -621,11 +782,13 @@ try {
 
   if (-not $usedMirror) {
     $ui.Prog.Value = 0
+    $ui.Pct.Text = '失败'
     $ui.Status.Text = '下载失败，原版本不受影响，仍可继续使用'
-    $ui.BtnCancel.Enabled = $true
-    $ui.BtnCancel.Text = '关闭'
-    while ($ui.Form.Visible -and -not $script:Cancelled) {
-      [System.Windows.Forms.Application]::DoEvents()
+    $ui.BtnCancel.IsEnabled = $true
+    $ui.BtnClose.IsEnabled = $true
+    $ui.BtnCancel.Content = '关闭'
+    while ($ui.Window.IsVisible -and -not $script:Cancelled) {
+      Pump-Ui
       Start-Sleep -Milliseconds 40
     }
     exit 1
@@ -633,7 +796,6 @@ try {
 
   Save-JsonNoBom -Path (Join-Path $targetDir 'manifest.json') -Object $bestManifest
 
-  # Sync desktop shortcut icon if changed
   if ($bestManifest.icon_sha256 -and $bestManifest.icon_file) {
     $icoPath = Join-Path $AppRoot 'app.ico'
     $expectedIcoSha = ([string]$bestManifest.icon_sha256).ToLowerInvariant()
@@ -668,7 +830,7 @@ try {
   Save-JsonNoBom -Path $CurrentPath -Object $state
 
   $ui.Status.Text = "正在清理老版本 v$oldVer…"
-  [System.Windows.Forms.Application]::DoEvents()
+  Pump-Ui
   Get-ChildItem -Path $VersionsDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Name -ne $bestVer) {
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $_.FullName
@@ -678,15 +840,16 @@ try {
 
   Write-Log "更新完成：v$oldVer -> v$bestVer (来源: $usedMirror)"
   $ui.Prog.Value = 100
-  $ui.Status.Text = "更新成功！已清理老版本，正在打开 v$bestVer…"
-  [System.Windows.Forms.Application]::DoEvents()
-  Start-Sleep -Milliseconds 900
-  $ui.Form.Close()
+  $ui.Pct.Text = '100%'
+  $ui.Status.Text = "更新完成！老版本已清理，正在打开 v$bestVer…"
+  Pump-Ui
+  Start-Sleep -Milliseconds 850
+  $ui.Window.Close()
 
   Launch-AppHtml -HtmlPath $targetHtml
 } finally {
-  if ($ui -and $ui.Form) {
-    try { $ui.Form.Close(); $ui.Form.Dispose() } catch {}
+  if ($ui -and $ui.Window) {
+    try { $ui.Window.Close() } catch {}
   }
   if ($hasLock) {
     try { $mutex.ReleaseMutex() } catch {}
