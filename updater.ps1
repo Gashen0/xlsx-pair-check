@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.4.0'
+$LocalUpdaterVersion = '2.4.1'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -58,18 +58,42 @@ function Compare-SemVer {
   return 0
 }
 
-function Ensure-ProtocolRegistered {
+function Ensure-SilentLaunchers {
+  param([string]$AppName = '双表核对')
   try {
+    $vbsPath = Join-Path $AppRoot 'launch.vbs'
+    $wscriptExe = "$env:WINDIR\System32\wscript.exe"
+    $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $hasVbs = Test-Path $vbsPath
+
     $baseKey = 'HKCU:\Software\Classes\xlsxpaircheck'
     $cmdKey = "$baseKey\shell\open\command"
-    $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $expectedCmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfPath`" -CheckUpdate"
+    $expectedCmd = if ($hasVbs) {
+      "`"$wscriptExe`" `"$vbsPath`" -CheckUpdate"
+    } else {
+      "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfPath`" -CheckUpdate"
+    }
     $curCmd = if (Test-Path $cmdKey) { (Get-ItemProperty -Path $cmdKey -Name '(default)' -ErrorAction SilentlyContinue).'(default)' } else { '' }
     if ($curCmd -ne $expectedCmd) {
       New-Item -Path $cmdKey -Force | Out-Null
       Set-ItemProperty -Path $baseKey -Name '(default)' -Value 'URL:XlsxPairCheck Protocol'
       New-ItemProperty -Path $baseKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
       Set-ItemProperty -Path $cmdKey -Name '(default)' -Value $expectedCmd
+    }
+
+    if ($hasVbs) {
+      $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk"
+      if (Test-Path $shortcutPath) {
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($shortcutPath)
+        $wantArgs = "`"$vbsPath`""
+        if ($sc.TargetPath -ne $wscriptExe -or $sc.Arguments -ne $wantArgs) {
+          $sc.TargetPath = $wscriptExe
+          $sc.Arguments = $wantArgs
+          $sc.Save()
+          Write-Log '桌面快捷方式已切换为无黑框静默启动'
+        }
+      }
     }
   } catch {}
 }
@@ -334,6 +358,21 @@ function Sync-ConfigAndUpdater {
       }
     }
   }
+
+  if ($BestManifest.launcher_sha256 -and $BestManifest.launcher_file) {
+    $vbsPath = Join-Path $AppRoot 'launch.vbs'
+    $expVbsSha = ([string]$BestManifest.launcher_sha256).ToLowerInvariant()
+    $curVbsSha = if (Test-Path $vbsPath) { (Get-FileHash -Path $vbsPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+    if ($curVbsSha -ne $expVbsSha) {
+      $vbsUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile ([string]$BestManifest.launcher_file) `
+        -ExpectedSha $expVbsSha -DestPath $vbsPath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
+      if ($vbsUsed) {
+        Write-Log "静默启动器 launch.vbs 已同步 ($vbsUsed)"
+      }
+    }
+  }
+  $appNm = if ($ConfigRef.Value.appName) { [string]$ConfigRef.Value.appName } else { '双表核对' }
+  Ensure-SilentLaunchers -AppName $appNm
 }
 
 function Create-UpdateDialog {
@@ -585,7 +624,7 @@ function Create-UpdateDialog {
   }
 }
 
-Ensure-ProtocolRegistered
+Ensure-SilentLaunchers
 
 $state = if (Test-Path $CurrentPath) {
   Get-Content -Raw -Encoding UTF8 $CurrentPath | ConvertFrom-Json
