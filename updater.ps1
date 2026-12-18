@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.1.0'
+$LocalUpdaterVersion = '2.1.1'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -380,6 +380,31 @@ try {
       }
     } else {
       Write-Log "当前已是最新版本 v$($state.current)"
+    }
+
+    # 4. Sync desktop shortcut icon (app.ico) if updated remotely
+    if ($bestManifest.icon_sha256 -and $bestManifest.icon_file) {
+      $icoPath = Join-Path $AppRoot 'app.ico'
+      $expectedIcoSha = ([string]$bestManifest.icon_sha256).ToLowerInvariant()
+      $curIcoSha = if (Test-Path $icoPath) { (Get-FileHash -Path $icoPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+      if ($curIcoSha -ne $expectedIcoSha) {
+        $icoUsed = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile ([string]$bestManifest.icon_file) `
+          -ExpectedSha $expectedIcoSha -DestPath $icoPath -TimeoutSec $downloadTimeoutSec -LabelPrefix "更新桌面图标"
+        if ($icoUsed) {
+          Write-Log "桌面图标已更新 ($icoUsed)"
+          try {
+            $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$($config.appName).lnk"
+            if (Test-Path $shortcutPath) {
+              $wsh = New-Object -ComObject WScript.Shell
+              $sc = $wsh.CreateShortcut($shortcutPath)
+              $sc.IconLocation = "$icoPath,0"
+              $sc.Save()
+            }
+            Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class XpcShell { [DllImport("shell32.dll")] public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction SilentlyContinue
+            [XpcShell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+          } catch {}
+        }
+      }
     }
   }
 

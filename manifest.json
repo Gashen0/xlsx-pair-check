@@ -1,15 +1,17 @@
 {
-  "version": "2.1.0",
-  "tag": "v2.1.0",
+  "version": "2.1.1",
+  "tag": "v2.1.1",
   "released_at": "2026-12-18",
-  "notes": "v2.1.0：支持 Git Tag 无缓存更新、更新器与镜像列表远程自更新、下载进度提示与单实例防重",
+  "notes": "v2.1.1：切换 1 号「琥珀双表标黄」品牌图标，并支持桌面快捷方式图标自动同步更新",
   "file": "index.html",
-  "size": 9588877,
-  "sha256": "b3d71fd0ca7e7213afab08d4d3a1a0d8f4c33cd000688c8e85c986f3375acb79",
-  "updater_version": "2.1.0",
+  "size": 9590031,
+  "sha256": "06ea6912a4216af54f28399d7932f25d2489870e30666883652e4e2088b57301",
+  "updater_version": "2.1.1",
   "updater_file": "updater.ps1",
-  "updater_sha256": "727650ff13dbf558e77faf030d007d45358bf9f7f1039b9b804d49a337d7fe81",
+  "updater_sha256": "733a59e5b744d7b296028131ae02d211cbbe2cfeccdef0ca9d5597a476d805be",
   "config_version": "2.1.0",
   "config_file": "config.json",
-  "config_sha256": "ec03ba04c21b7a4a1bb4ea4d6f3bb76a04eb156ec961cfab329123d2861d246b"
+  "config_sha256": "ec03ba04c21b7a4a1bb4ea4d6f3bb76a04eb156ec961cfab329123d2861d246b",
+  "icon_file": "app.ico",
+  "icon_sha256": "29ac6e66882c41ca908033b97d38fc7ff2553ab8b886560a288a3040b43eece8"
 }
