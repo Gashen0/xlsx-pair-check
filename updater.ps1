@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.3.1'
+$LocalUpdaterVersion = '2.3.2'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -58,7 +58,37 @@ function Compare-SemVer {
   return 0
 }
 
-function Ensure-ProtocolRegistered {
+function function Load-UpdaterConfig {
+  $fallback = [PSCustomObject]@{
+    appName = '双表核对'
+    installDirName = 'XlsxPairCheck'
+    configVersion = '0.0.0'
+    timeoutSec = 6
+    downloadTimeoutSec = 60
+    keepVersions = 3
+    mirrors = @(
+      'https://gh-proxy.com/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
+      'https://jsd.onmicrosoft.cn/gh/Gashen0/xlsx-pair-check@main',
+      'https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://fastly.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://gcore.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://gashen0.github.io/xlsx-pair-check'
+    )
+  }
+  try {
+    if (Test-Path $ConfigPath) {
+      $loaded = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+      if ($loaded -and $loaded.mirrors -and $loaded.mirrors.Count -gt 0) {
+        return $loaded
+      }
+    }
+  } catch {
+    Write-Log "读取 config.json 失败，使用内置兜底源: $($_.Exception.Message)"
+  }
+  return $fallback
+}
+
+Ensure-ProtocolRegistered {
   try {
     $baseKey = 'HKCU:\Software\Classes\xlsxpaircheck'
     $cmdKey = "$baseKey\shell\open\command"
@@ -149,13 +179,14 @@ function Invoke-FastDownload {
     $outStream = [System.IO.File]::Create($OutFile)
     $buf = New-Object byte[] 65536
     $done = [long]0
-    $lastTick = [Environment]::TickCount
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastMs = [long]0
     while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
       $outStream.Write($buf, 0, $read)
       $done += $read
-      $now = [Environment]::TickCount
-      if (($now - $lastTick) -ge 120) {
-        $lastTick = $now
+      $nowMs = $sw.ElapsedMilliseconds
+      if (($nowMs - $lastMs) -ge 120) {
+        $lastMs = $nowMs
         if ($OnProgress) { & $OnProgress $done $total }
       }
     }
@@ -210,8 +241,9 @@ function Check-MirrorsParallel {
     }
   }
 
-  $deadline = [Environment]::TickCount + ($TimeoutSec * 1000) + 600
-  while ([Environment]::TickCount -lt $deadline) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $limitMs = ($TimeoutSec * 1000) + 600
+  while ($sw.ElapsedMilliseconds -lt $limitMs) {
     if ($OnTick) {
       $keepGoing = & $OnTick
       if ($keepGoing -eq $false) {
@@ -375,6 +407,36 @@ function Create-UpdateDialog {
   }
 }
 
+function Load-UpdaterConfig {
+  $fallback = [PSCustomObject]@{
+    appName = '双表核对'
+    installDirName = 'XlsxPairCheck'
+    configVersion = '0.0.0'
+    timeoutSec = 6
+    downloadTimeoutSec = 60
+    keepVersions = 3
+    mirrors = @(
+      'https://gh-proxy.com/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
+      'https://jsd.onmicrosoft.cn/gh/Gashen0/xlsx-pair-check@main',
+      'https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://fastly.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://gcore.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://gashen0.github.io/xlsx-pair-check'
+    )
+  }
+  try {
+    if (Test-Path $ConfigPath) {
+      $loaded = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+      if ($loaded -and $loaded.mirrors -and $loaded.mirrors.Count -gt 0) {
+        return $loaded
+      }
+    }
+  } catch {
+    Write-Log "读取 config.json 失败，使用内置兜底源: $($_.Exception.Message)"
+  }
+  return $fallback
+}
+
 Ensure-ProtocolRegistered
 
 $state = if (Test-Path $CurrentPath) {
@@ -412,12 +474,13 @@ try {
     exit 0
   }
 
-  $config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
-  $timeoutSec = if ($config.timeoutSec) { [int]$config.timeoutSec } else { 4 }
+  $config = Load-UpdaterConfig
+  $timeoutSec = if ($config.timeoutSec) { [int]$config.timeoutSec } else { 6 }
   $downloadTimeoutSec = if ($config.downloadTimeoutSec) { [int]$config.downloadTimeoutSec } else { 60 }
 
   $script:WantUpdate = $false
   $script:Cancelled = $false
+  $script:IsDownloading = $false
 
   if ($CheckUpdate -or -not $localHtml -or -not (Test-Path $localHtml)) {
     # Interactive mode: show dialog immediately while checking mirrors
@@ -427,8 +490,11 @@ try {
     $ui.Prog.Style = 'Marquee'
     $ui.Prog.MarqueeAnimationSpeed = 25
     $ui.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
-    $ui.BtnCancel.Add_Click({ $script:Cancelled = $true; $ui.Form.Close() })
-    $ui.Form.Add_FormClosing({ if (-not $script:WantUpdate) { $script:Cancelled = $true } })
+    $ui.BtnCancel.Add_Click({ if (-not $script:IsDownloading) { $script:Cancelled = $true; $ui.Form.Close() } })
+    $ui.Form.Add_FormClosing({
+      if ($script:IsDownloading) { $_.Cancel = $true; return }
+      if (-not $script:WantUpdate) { $script:Cancelled = $true }
+    })
     $ui.Form.Show()
     [System.Windows.Forms.Application]::DoEvents()
 
@@ -495,8 +561,11 @@ try {
     Start-Sleep -Milliseconds 800
     $ui = Create-UpdateDialog
     $ui.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
-    $ui.BtnCancel.Add_Click({ $script:Cancelled = $true; $ui.Form.Close() })
-    $ui.Form.Add_FormClosing({ if (-not $script:WantUpdate) { $script:Cancelled = $true } })
+    $ui.BtnCancel.Add_Click({ if (-not $script:IsDownloading) { $script:Cancelled = $true; $ui.Form.Close() } })
+    $ui.Form.Add_FormClosing({
+      if ($script:IsDownloading) { $_.Cancel = $true; return }
+      if (-not $script:WantUpdate) { $script:Cancelled = $true }
+    })
     $ui.Form.Show()
     $ui.Form.Activate()
     [System.Windows.Forms.Application]::DoEvents()
@@ -522,6 +591,7 @@ try {
     exit 0
   }
 
+  $script:IsDownloading = $true
   $ui.BtnUpdate.Enabled = $false
   $ui.BtnCancel.Enabled = $false
   $ui.Status.Text = "正在准备下载 v$bestVer…"
@@ -532,19 +602,22 @@ try {
   $targetHtml = Join-Path $targetDir 'index.html'
   $progressCb = {
     param($done, $total)
-    $mb = [Math]::Round($done / 1MB, 1)
-    if ($total -gt 0) {
-      $pct = [Math]::Min(100, [int](($done * 100) / $total))
-      $ui.Prog.Value = $pct
-      $ui.Status.Text = "正在下载新版本 v$bestVer... $pct%（${mb} / ${sizeMb} MB）"
-    } else {
-      $ui.Status.Text = "正在下载新版本 v$bestVer... 已下载 ${mb} MB"
-    }
-    [System.Windows.Forms.Application]::DoEvents()
+    try {
+      $mb = [Math]::Round($done / 1MB, 1)
+      if ($total -gt 0) {
+        $pct = [Math]::Min(100, [int](($done * 100) / $total))
+        $ui.Prog.Value = $pct
+        $ui.Status.Text = "正在下载新版本 v$bestVer... $pct%（${mb} / ${sizeMb} MB）"
+      } else {
+        $ui.Status.Text = "正在下载新版本 v$bestVer... 已下载 ${mb} MB"
+      }
+      [System.Windows.Forms.Application]::DoEvents()
+    } catch {}
   }
 
   $usedMirror = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile $relFile `
     -ExpectedSha $bestManifest.sha256 -DestPath $targetHtml -TimeoutSec $downloadTimeoutSec -OnProgress $progressCb
+  $script:IsDownloading = $false
 
   if (-not $usedMirror) {
     $ui.Prog.Value = 0

@@ -1,8 +1,8 @@
 {
   "appName": "双表核对",
   "installDirName": "XlsxPairCheck",
-  "configVersion": "2.1.0",
-  "timeoutSec": 4,
+  "configVersion": "2.1.1",
+  "timeoutSec": 6,
   "downloadTimeoutSec": 60,
   "keepVersions": 3,
   "mirrors": [
