@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.7.0'
+$BridgeVersion = '2.8.0'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -15,6 +15,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 [ComImport, Guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -65,6 +66,27 @@ public class XpcWinAuto {
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+  public delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumChildProc cb, IntPtr lParam);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int maxCount);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+
+  public static bool HasChildClass(long parentHwnd, string className) {
+    if (parentHwnd <= 0 || string.IsNullOrEmpty(className)) return false;
+    bool found = false;
+    try {
+      EnumChildWindows((IntPtr)parentHwnd, (h, l) => {
+        if (!IsWindowVisible(h)) return true;
+        var sb = new StringBuilder(128);
+        if (GetClassName(h, sb, 128) > 0 && sb.ToString() == className) {
+          found = true;
+          return false;
+        }
+        return true;
+      }, IntPtr.Zero);
+    } catch {}
+    return found;
+  }
 
   static IXpcUIA _uia;
   static IXpcWalker _walker;
@@ -663,14 +685,36 @@ try {
 
       if ($isMin) {
         if ($procName -match '^(kdocs|wps|wpsoffice|et|金山文档)' -or $w.Name -match '金山文档|WPS云文档') {
+          $isWpsMin = ($procName -match '^(wps|wpsoffice|et)$') -and ($w.Name -match '\s*-\s*WPS Office$')
+          $cleanTitle = if ($w.Name -match '^(.+?)\s*-\s*WPS Office$') { $Matches[1].Trim() } else { $w.Name }
           [void]$results.Add([PSCustomObject]@{
             handle = $w.Handle
             tabName = ''
             tabControlType = 50000
-            title = $w.Name
-            source = '金山文档（已最小化，点击自动还原）'
+            fileId = ''
+            title = $cleanTitle
+            source = if ($isWpsMin) { 'WPS Office 云端表（已最小化）' } else { '金山文档（已最小化，点击自动还原）' }
             active = $false
             minimized = $true
+            isWpsCef = $isWpsMin
+          })
+        }
+        continue
+      }
+
+      if ($procName -match '^(wps|wpsoffice|et)$' -and $w.Name -match '^(.+?)\s*-\s*WPS Office$') {
+        $wpsTitle = $Matches[1].Trim()
+        if ($wpsTitle -notmatch '^(首页|稻壳|WPS|新建|云文档|稻壳AI模板)$' -and [XpcWinAuto]::HasChildClass($w.Handle, 'CefBrowserWindow')) {
+          [void]$results.Add([PSCustomObject]@{
+            handle = $w.Handle
+            tabName = ''
+            tabControlType = 50000
+            fileId = ''
+            title = $wpsTitle
+            source = 'WPS Office 云端表'
+            active = $true
+            minimized = $false
+            isWpsCef = $true
           })
         }
         continue
@@ -828,8 +872,13 @@ try {
 
       if (-not $existingPair -and -not $createBtn) {
         # 1. 打开 效率 -> 高级开发 -> AirScript脚本编辑器
-        $effBtn = Wait-UiaNode -Hwnd $hwnd -Name '效率' -ControlType 50000 -TimeoutMs 2500
+        $effBtn = Wait-UiaNode -Hwnd $hwnd -Name '效率' -ControlType 50000 -TimeoutMs 3000
         if (-not $effBtn) {
+          $loginBtn = Find-UiaNode -Hwnd $hwnd -Name '立即登录' -ControlType 50000
+          if ($loginBtn) {
+            Write-BridgeLog "auto-connect fail: not logged in"
+            return @{ ok = $false; error = '该窗口尚未登录金山账号，请先登录后重试' }
+          }
           Write-BridgeLog "auto-connect fail: 效率 not found"
           return @{ ok = $false; error = '没找到「效率」菜单，请确认当前打开的是金山文档表格（不是微信小程序或首页列表）' }
         }
@@ -991,7 +1040,7 @@ try {
               ok = $false
               needTokenOnly = $true
               webhook = $webhook
-              docTitle = if ($tabName) { $tabName } else { '金山云端表' }
+              docTitle = if ($tabName) { $tabName } elseif ($Payload.docTitle) { [string]$Payload.docTitle } else { '' }
               error = "已自动拿到「$tabName」的 Webhook，但当前金山账号以前创建过脚本令牌（金山规定旧令牌仅创建时可见一次）。请在下方「脚本令牌」填一次旧令牌并点「拉取云端表」（填一次后本机永久记住，以后换表都一键直连）；或在金山文档窗口点「删除令牌」新建后再点「一键自动接入」。"
             }
           }
@@ -1023,7 +1072,7 @@ try {
         webhook = $webhook
         token = $token
         reusedToken = $reusedToken
-        docTitle = if ($tabName) { $tabName } else { '金山云端表' }
+        docTitle = if ($tabName) { $tabName } elseif ($Payload.docTitle) { [string]$Payload.docTitle } else { '' }
       }
     } catch {
       Write-BridgeLog "auto-connect exception: $($_.Exception.Message)"
@@ -1034,6 +1083,416 @@ try {
         try { [XpcWinAuto]::FocusWindow($prevFg) } catch {}
       }
     }
+  }
+
+  function Invoke-KdocsOpenUrl {
+    param($Payload)
+    $url = ([string]$Payload.url).Trim()
+    if ($url -notmatch '^https://(www\.|365\.)?(kdocs\.cn|docs\.wps\.cn)/(l|p|et|wo)/([A-Za-z0-9_-]+)') {
+      return @{ ok = $false; error = '请粘贴有效的金山文档 / WPS 云文档分享链接（如 https://www.kdocs.cn/l/...）' }
+    }
+    $fid = $Matches[4]
+
+    $cur = (Get-KdocsWindows).windows
+    $existing = @($cur | Where-Object { -not $_.isWpsCef -and $_.fileId -eq $fid }) | Select-Object -First 1
+    if ($existing) {
+      return @{ ok = $true; window = $existing }
+    }
+
+    Write-BridgeLog "open-url launching Edge for fileId=$fid"
+    $edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    if (-not (Test-Path $edge)) { $edge = "C:\Program Files\Microsoft\Edge\Application\msedge.exe" }
+    if (Test-Path $edge) {
+      Start-Process -FilePath $edge -ArgumentList @($url)
+    } else {
+      Start-Process $url
+    }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 11000) {
+      Start-Sleep -Milliseconds 450
+      $wins = (Get-KdocsWindows).windows
+      $found = @($wins | Where-Object { -not $_.isWpsCef -and $_.fileId -eq $fid }) | Select-Object -First 1
+      if ($found) {
+        $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($waitSw.ElapsedMilliseconds -lt 4000) {
+          $loginBtn = Find-UiaNode -Hwnd $found.handle -Name '立即登录' -ControlType 50000
+          if ($loginBtn) {
+            return @{ ok = $false; error = '已在浏览器打开该表，请先在浏览器点「立即登录」金山账号，然后再点一次「⚡ 链接接入」' }
+          }
+          $effBtn = Find-UiaNode -Hwnd $found.handle -Name '效率' -ControlType 50000
+          if ($effBtn) {
+            return @{ ok = $true; window = $found }
+          }
+          Start-Sleep -Milliseconds 250
+        }
+        return @{ ok = $true; window = $found }
+      }
+    }
+    return @{ ok = $false; error = '已在浏览器打开链接，但等待页面加载超时，请确认浏览器已登录金山账号后点「重新扫描」' }
+  }
+
+  # ---- 官方 kdocs-cli 引擎（免脚本/免点击/直接读写 WPS 云端表） ----
+  function Get-KdocsCliPath {
+    $candidates = @(
+      (Join-Path $env:LOCALAPPDATA 'kdocs-cli\kdocs-cli.exe'),
+      (Join-Path $AppRoot 'kdocs-cli.exe')
+    )
+    foreach ($c in $candidates) {
+      if ($c -and (Test-Path $c)) { return $c }
+    }
+    $cmd = Get-Command 'kdocs-cli' -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+  }
+
+  function Format-CliArg {
+    param([string]$Arg)
+    if ($null -eq $Arg) { return '""' }
+    $esc = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+    $esc = [regex]::Replace($esc, '(\\+)$', '$1$1')
+    return '"' + $esc + '"'
+  }
+
+  function Invoke-KdocsCli {
+    param([string[]]$CliArgs, [int]$TimeoutMs = 30000)
+    $exe = Get-KdocsCliPath
+    if (-not $exe) {
+      throw '尚未安装 kdocs-cli，请先点「一键安装官方云组件」'
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = (($CliArgs | ForEach-Object { Format-CliArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $errSb = New-Object System.Text.StringBuilder
+    $errEvent = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action {
+      if ($null -ne $EventArgs.Data) { [void]$Event.MessageData.AppendLine($EventArgs.Data) }
+    } -MessageData $errSb
+    try {
+      [void]$proc.Start()
+      $proc.BeginErrorReadLine()
+      $stdout = $proc.StandardOutput.ReadToEnd()
+      if (-not $proc.WaitForExit($TimeoutMs)) {
+        try { $proc.Kill() } catch {}
+        throw 'kdocs-cli 调用超时，请检查网络连接后重试'
+      }
+      $proc.WaitForExit()
+    } finally {
+      if ($errEvent) {
+        try { Unregister-Event -SourceIdentifier $errEvent.Name -ErrorAction SilentlyContinue } catch {}
+        try { Remove-Job -Id $errEvent.Id -Force -ErrorAction SilentlyContinue } catch {}
+      }
+    }
+
+    $stderr = $errSb.ToString().Trim()
+    $outTrim = ([string]$stdout).Trim()
+    $parsed = $null
+    if ($outTrim.StartsWith('{') -or $outTrim.StartsWith('[')) {
+      try { $parsed = $outTrim | ConvertFrom-Json } catch { $parsed = $null }
+    }
+    if ($null -ne $parsed -and $null -ne $parsed.PSObject.Properties['code'] -and [int]$parsed.code -ne 0) {
+      $msg = if ($parsed.message) { [string]$parsed.message } else { "错误码 $($parsed.code)" }
+      if ([int]$parsed.code -eq 400006) {
+        throw "AUTH_EXPIRED:金山登录已过期，请点「重新登录 WPS/金山账号」"
+      }
+      throw $msg
+    }
+    if ($proc.ExitCode -ne 0 -and $null -eq $parsed) {
+      $errObj = $null
+      foreach ($line in ($stderr -split "`r?`n")) {
+        $lt = $line.Trim()
+        if ($lt.StartsWith('{')) {
+          try { $errObj = $lt | ConvertFrom-Json; break } catch {}
+        }
+      }
+      if ($errObj -and $errObj.message) {
+        if ($errObj.code -and [int]$errObj.code -eq 400006) {
+          throw "AUTH_EXPIRED:金山登录已过期，请点「重新登录 WPS/金山账号」"
+        }
+        throw [string]$errObj.message
+      }
+      if ($stderr) { throw $stderr }
+      throw "kdocs-cli 返回退出码 $($proc.ExitCode)"
+    }
+    return [PSCustomObject]@{ raw = $outTrim; data = $parsed; stderr = $stderr }
+  }
+
+  function Get-KdocsCliStatus {
+    $exe = Get-KdocsCliPath
+    if (-not $exe) {
+      return @{ ok = $true; installed = $false; version = ''; authenticated = $false }
+    }
+    $ver = ''
+    try {
+      $vRes = Invoke-KdocsCli -CliArgs @('version') -TimeoutMs 5000
+      $ver = ($vRes.raw -split "`r?`n" | Select-Object -First 1).Trim()
+    } catch {}
+    $auth = $false
+    try {
+      $aRes = Invoke-KdocsCli -CliArgs @('auth', 'status') -TimeoutMs 6000
+      if ($aRes.data) { $auth = [bool]$aRes.data.authenticated }
+    } catch {}
+    return @{ ok = $true; installed = $true; version = $ver; authenticated = $auth }
+  }
+
+  function Install-KdocsCli {
+    $dir = Join-Path $env:LOCALAPPDATA 'kdocs-cli'
+    $exe = Join-Path $dir 'kdocs-cli.exe'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -match 'ARM64') { 'arm64' } else { 'amd64' }
+    $urls = @(
+      "https://wpsai.wpscdn.cn/skillhub/pro/v2.10.2/releases/kdocs-cli-2.10.2-windows-${arch}.zip",
+      "https://wpsai.wpscdn.cn/skillhub/pro/v2.9.0/releases/kdocs-cli-2.9.0-windows-${arch}.zip"
+    )
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "xpc-kdocs-cli-$PID"
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+      $zipPath = Join-Path $tmp 'kdocs-cli.zip'
+      $dlOk = $false
+      foreach ($u in $urls) {
+        try {
+          Invoke-WebRequest -Uri $u -OutFile $zipPath -UseBasicParsing -TimeoutSec 30
+          if ((Test-Path $zipPath) -and (Get-Item $zipPath).Length -gt 100000) {
+            $dlOk = $true
+            break
+          }
+        } catch {}
+      }
+      if (-not $dlOk) {
+        return @{ ok = $false; error = '从 WPS 官方下载 kdocs-cli 失败，请检查网络连接' }
+      }
+      Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
+      $bin = Get-ChildItem -Path $tmp -Filter 'kdocs-cli.exe' -Recurse | Select-Object -First 1
+      if (-not $bin) {
+        return @{ ok = $false; error = '安装包内未找到 kdocs-cli.exe' }
+      }
+      Copy-Item -Path $bin.FullName -Destination $exe -Force
+    } finally {
+      Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return (Get-KdocsCliStatus)
+  }
+
+  function Start-KdocsCliLogin {
+    $exe = Get-KdocsCliPath
+    if (-not $exe) {
+      $inst = Install-KdocsCli
+      if (-not $inst.installed) {
+        return @{ ok = $false; error = if ($inst.error) { $inst.error } else { '安装 kdocs-cli 失败' } }
+      }
+      $exe = Get-KdocsCliPath
+    }
+    Start-Process -FilePath $exe -ArgumentList @('auth', 'login') -WindowStyle Hidden
+    return @{ ok = $true; started = $true }
+  }
+
+  function Get-KdocsTargetHash($Payload) {
+    $u = ([string]$Payload.url).Trim()
+    $lid = ([string]$Payload.linkId).Trim()
+    $fid = ([string]$Payload.fileId).Trim()
+    if ($u) { return @{ url = $u } }
+    if ($lid) { return @{ link_id = $lid } }
+    if ($fid) { return @{ file_id = $fid } }
+    return $null
+  }
+
+  function Invoke-KdocsCliRecent {
+    param([string]$Query = '')
+    $res = Invoke-KdocsCli -CliArgs @('drive', 'list-latest-items', '{}') -TimeoutMs 15000
+    $items = New-Object System.Collections.ArrayList
+    $rawItems = if ($res.data -and $res.data.items) { @($res.data.items) } else { @() }
+    $qLower = ([string]$Query).Trim().ToLowerInvariant()
+    foreach ($it in $rawItems) {
+      $f = $it.file
+      if (-not $f) { continue }
+      $fname = [string]$f.name
+      if ($fname -notmatch '\.(xlsx|xls|et|ksheet)$') { continue }
+      if ($qLower -and -not $fname.ToLowerInvariant().Contains($qLower)) { continue }
+      $title = ($fname -replace '\.(xlsx|xls|et|ksheet)$', '')
+      [void]$items.Add([PSCustomObject]@{
+        title = $title
+        name = $fname
+        linkUrl = [string]$f.link_url
+        linkId = [string]$f.link_id
+        fileId = [string]$f.id
+        shared = [bool]$f.shared
+        mtime = $it.mtime
+        src = if ($it.file_src -and $it.file_src.name) { [string]$it.file_src.name } else { '云文档' }
+      })
+    }
+    return @{ ok = $true; items = @($items) }
+  }
+
+  function Invoke-KdocsCliRead {
+    param($Payload)
+    $tgt = Get-KdocsTargetHash $Payload
+    if ($null -eq $tgt) {
+      return @{ ok = $false; error = '缺少云端表格 url / linkId / fileId' }
+    }
+    $infoJson = $tgt | ConvertTo-Json -Compress
+    $infoRes = Invoke-KdocsCli -CliArgs @('sheet', 'get-sheets-info', $infoJson) -TimeoutMs 20000
+    $allSheets = if ($infoRes.data -and $infoRes.data.detail -and $infoRes.data.detail.sheetsInfo) {
+      @($infoRes.data.detail.sheetsInfo | Where-Object { ([string]$_.sheetName) -notmatch '^WpsReserved_' })
+    } else { @() }
+    if ($allSheets.Count -eq 0) {
+      return @{ ok = $false; error = '未在该云文档里找到任何可读取的工作表（确认链接是否为表格文件）' }
+    }
+
+    $wantSheet = ([string]$Payload.sheetName).Trim()
+    $target = $null
+    if ($wantSheet) {
+      $target = $allSheets | Where-Object { [string]$_.sheetName -eq $wantSheet } | Select-Object -First 1
+    }
+    if ($null -eq $target) {
+      $target = $allSheets | Where-Object { $_.isVisible -and -not $_.isEmpty } | Select-Object -First 1
+    }
+    if ($null -eq $target) { $target = $allSheets[0] }
+
+    $wsId = [int]$target.sheetId
+    $sheetNames = @($allSheets | ForEach-Object { [string]$_.sheetName })
+    if ([bool]$target.isEmpty -or [int]$target.rowTo -lt 0) {
+      return @{
+        ok = $true
+        sheetId = $wsId
+        sheetName = [string]$target.sheetName
+        sheetNames = $sheetNames
+        totalRows = 0
+        totalCols = 1
+        rows = @()
+      }
+    }
+
+    $totalRows = [int]$target.rowTo + 1
+    $totalCols = [Math]::Max(1, [int]$target.colTo + 1)
+    $readRows = [Math]::Min($totalRows, 20000)
+    $readCols = [Math]::Min($totalCols, 40)
+
+    $grid = New-Object System.Collections.ArrayList
+    for ($r = 0; $r -lt $readRows; $r++) {
+      [void]$grid.Add((New-Object string[] $readCols))
+    }
+
+    $chunk = 300
+    for ($start = 0; $start -lt $readRows; $start += $chunk) {
+      $end = [Math]::Min($readRows - 1, $start + $chunk - 1)
+      $reqObj = @{}
+      foreach ($k in $tgt.Keys) { $reqObj[$k] = $tgt[$k] }
+      $reqObj['worksheet_id'] = $wsId
+      $reqObj['range'] = @{
+        rowFrom = $start
+        rowTo = $end
+        colFrom = 0
+        colTo = ($readCols - 1)
+      }
+      $reqJson = $reqObj | ConvertTo-Json -Compress -Depth 4
+      $rdRes = Invoke-KdocsCli -CliArgs @('sheet', 'get-range-data', $reqJson) -TimeoutMs 25000
+      $cells = if ($rdRes.data -and $rdRes.data.detail -and $rdRes.data.detail.rangeData) { @($rdRes.data.detail.rangeData) } else { @() }
+      foreach ($c in $cells) {
+        $rr = [int]$c.rowFrom
+        $cc = [int]$c.colFrom
+        if ($rr -ge 0 -and $rr -lt $readRows -and $cc -ge 0 -and $cc -lt $readCols) {
+          $txt = if ($null -ne $c.cellText) { [string]$c.cellText } elseif ($null -ne $c.originalCellValue) { [string]$c.originalCellValue } else { '' }
+          $grid[$rr][$cc] = $txt
+        }
+      }
+    }
+
+    return @{
+      ok = $true
+      sheetId = $wsId
+      sheetName = [string]$target.sheetName
+      sheetNames = $sheetNames
+      totalRows = $totalRows
+      totalCols = $readCols
+      rows = @($grid)
+    }
+  }
+
+  function Invoke-KdocsCliHighlight {
+    param($Payload)
+    $tgt = Get-KdocsTargetHash $Payload
+    if ($null -eq $tgt) {
+      return @{ ok = $false; error = '缺少云端表格 url / linkId / fileId' }
+    }
+    $wsId = if ($Payload.sheetId) { [int]$Payload.sheetId } else { 0 }
+    if ($wsId -le 0) {
+      $infoJson = $tgt | ConvertTo-Json -Compress
+      $infoRes = Invoke-KdocsCli -CliArgs @('sheet', 'get-sheets-info', $infoJson) -TimeoutMs 15000
+      $allSheets = if ($infoRes.data -and $infoRes.data.detail -and $infoRes.data.detail.sheetsInfo) { @($infoRes.data.detail.sheetsInfo) } else { @() }
+      $want = ([string]$Payload.sheetName).Trim()
+      $match = if ($want) { $allSheets | Where-Object { [string]$_.sheetName -eq $want } | Select-Object -First 1 } else { $allSheets[0] }
+      if (-not $match) { $match = $allSheets[0] }
+      if ($match) { $wsId = [int]$match.sheetId }
+    }
+    if ($wsId -le 0) {
+      return @{ ok = $false; error = '无法定位目标工作表 ID' }
+    }
+
+    $seen = @{}
+    $nums = New-Object System.Collections.Generic.List[int]
+    foreach ($r in @($Payload.rows)) {
+      $rn = [int]$r
+      if ($rn -ge 1 -and -not $seen.ContainsKey($rn)) {
+        $seen[$rn] = $true
+        [void]$nums.Add($rn)
+      }
+    }
+    if ($nums.Count -eq 0) {
+      return @{ ok = $true; mode = [string]$Payload.mode; count = 0; ranges = 0 }
+    }
+    $nums.Sort()
+
+    $intervals = New-Object System.Collections.ArrayList
+    foreach ($rn in $nums) {
+      $z = $rn - 1
+      if ($intervals.Count -gt 0 -and ($intervals[$intervals.Count - 1].row_to + 1) -eq $z) {
+        $intervals[$intervals.Count - 1].row_to = $z
+      } else {
+        [void]$intervals.Add([PSCustomObject]@{ row_from = $z; row_to = $z })
+      }
+    }
+
+    $maxCols = if ($Payload.maxCols -and [int]$Payload.maxCols -gt 0) { [int]$Payload.maxCols } else { 1 }
+    $colTo = [Math]::Max(0, $maxCols - 1)
+    $mode = if ([string]$Payload.mode -eq 'restore') { 'restore' } else { 'highlight' }
+    $fillObj = if ($mode -eq 'restore') {
+      @{ type = 0; back = @{ type = 254; value = 0; tint = 0 }; fore = @{ type = 255; value = 0; tint = 0 } }
+    } else {
+      @{ type = 1; back = @{ type = 2; value = [long]4294967040; tint = 0 }; fore = @{ type = 255; value = 0; tint = 0 } }
+    }
+
+    $batchLimit = 40
+    for ($i = 0; $i -lt $intervals.Count; $i += $batchLimit) {
+      $endIdx = [Math]::Min($intervals.Count - 1, $i + $batchLimit - 1)
+      $rangeData = New-Object System.Collections.ArrayList
+      for ($j = $i; $j -le $endIdx; $j++) {
+        $iv = $intervals[$j]
+        [void]$rangeData.Add(@{
+          op_type = 'cell_operation_type_format'
+          row_from = $iv.row_from
+          row_to = $iv.row_to
+          col_from = 0
+          col_to = $colTo
+          xf = @{ fill = $fillObj }
+        })
+      }
+      $reqObj = @{}
+      foreach ($k in $tgt.Keys) { $reqObj[$k] = $tgt[$k] }
+      $reqObj['worksheet_id'] = $wsId
+      $reqObj['range_data'] = @($rangeData)
+      $reqJson = $reqObj | ConvertTo-Json -Compress -Depth 8
+      [void](Invoke-KdocsCli -CliArgs @('sheet', 'range-data-batch-update', $reqJson) -TimeoutMs 25000)
+    }
+
+    return @{ ok = $true; mode = $mode; count = $nums.Count; ranges = $intervals.Count }
   }
 
   $listener = New-Object System.Net.HttpListener
@@ -1064,8 +1523,19 @@ try {
           Send-JsonResponse -Resp $resp -StatusCode 200 -Object @{
             ok = $true
             version = $BridgeVersion
-            capabilities = @('kdocs', 'office', 'kdocs_auto')
+            capabilities = @('kdocs', 'office', 'kdocs_auto', 'kdocs_cli')
           }
+          continue
+        }
+
+        if ($method -eq 'GET' -and $path -eq '/kdocs-cli/status') {
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-KdocsCliStatus)
+          continue
+        }
+
+        if ($method -eq 'GET' -and $path -eq '/kdocs-cli/recent') {
+          $q = if ($req.QueryString -and $req.QueryString['q']) { [string]$req.QueryString['q'] } else { '' }
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsCliRecent -Query $q)
           continue
         }
 
@@ -1101,6 +1571,26 @@ try {
           }
           if ($path -eq '/kdocs/auto-connect') {
             Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsAutoConnect -Payload $payload)
+            continue
+          }
+          if ($path -eq '/kdocs/open-url') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsOpenUrl -Payload $payload)
+            continue
+          }
+          if ($path -eq '/kdocs-cli/install') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Install-KdocsCli)
+            continue
+          }
+          if ($path -eq '/kdocs-cli/login') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Start-KdocsCliLogin)
+            continue
+          }
+          if ($path -eq '/kdocs-cli/read') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsCliRead -Payload $payload)
+            continue
+          }
+          if ($path -eq '/kdocs-cli/highlight') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsCliHighlight -Payload $payload)
             continue
           }
         }
