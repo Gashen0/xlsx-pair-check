@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.5.2'
+$LocalUpdaterVersion = '2.6.0'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -561,6 +561,11 @@ function Sync-ConfigAndUpdater {
         -ExpectedSha $expBridgeSha -DestPath $bridgePath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
       if ($bridgeUsed) {
         Write-Log "金山云端桥接 kdocs_bridge.ps1 已同步 ($bridgeUsed)"
+        try {
+          Get-CimInstance Win32_Process -Filter 'Name="powershell.exe"' -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'kdocs_bridge\.ps1' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch {}
       }
     }
   }

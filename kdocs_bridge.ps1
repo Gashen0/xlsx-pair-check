@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.5.0'
+$BridgeVersion = '2.6.0'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -8,6 +8,150 @@ try {
 } catch {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
+
+Add-Type -AssemblyName System.Windows.Forms
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+[ComImport, Guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IXpcUIA {
+  void m0(); void m1();
+  [return: MarshalAs(UnmanagedType.Interface)] object GetRootElement();
+  [return: MarshalAs(UnmanagedType.Interface)] object ElementFromHandle(IntPtr hwnd);
+  void m4(); void m5(); void m6(); void m7(); void m8(); void m9(); void m10();
+  [return: MarshalAs(UnmanagedType.Interface)] object get_ControlViewWalker();
+}
+
+[ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IXpcWalker {
+  [return: MarshalAs(UnmanagedType.Interface)] object GetParentElement([MarshalAs(UnmanagedType.Interface)] object el);
+  [return: MarshalAs(UnmanagedType.Interface)] object GetFirstChildElement([MarshalAs(UnmanagedType.Interface)] object el);
+  [return: MarshalAs(UnmanagedType.Interface)] object GetLastChildElement([MarshalAs(UnmanagedType.Interface)] object el);
+  [return: MarshalAs(UnmanagedType.Interface)] object GetNextSiblingElement([MarshalAs(UnmanagedType.Interface)] object el);
+}
+
+[ComImport, Guid("D22108AA-8AC5-49A5-837B-37BBB3D7591E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IXpcEl {
+  void SetFocus(); void GetRuntimeId(); void FindFirst(); void FindAll(); void m4(); void m5(); void m6();
+  object GetCurrentPropertyValue(int id);
+}
+
+public class XpcNodeInfo {
+  public int ControlType;
+  public string Name;
+  public string Value;
+  public int Left;
+  public int Top;
+  public int Width;
+  public int Height;
+  public long Handle;
+}
+
+public class XpcWinAuto {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+  static IXpcUIA _uia;
+  static IXpcWalker _walker;
+
+  static void EnsureUia() {
+    if (_uia == null) {
+      var t = Type.GetTypeFromCLSID(new Guid("FF48DBA4-60EF-4201-AA87-54103EEF594E"));
+      _uia = (IXpcUIA)Activator.CreateInstance(t);
+      _walker = (IXpcWalker)_uia.get_ControlViewWalker();
+    }
+  }
+
+  public static double GetWindowDpiScale(long hwnd) {
+    try {
+      uint dpi = GetDpiForWindow((IntPtr)hwnd);
+      if (dpi >= 96) return dpi / 96.0;
+    } catch {}
+    return 1.0;
+  }
+
+  public static void FocusWindow(long hwnd) {
+    IntPtr h = (IntPtr)hwnd;
+    if (IsIconic(h)) ShowWindow(h, 9);
+    else ShowWindow(h, 5);
+    SetForegroundWindow(h);
+  }
+
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(50);
+    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(35);
+    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+  }
+
+  public static void SendKeysText(string keys) {
+    SendKeys.SendWait(keys);
+  }
+
+  static XpcNodeInfo ToInfo(IXpcEl el) {
+    var info = new XpcNodeInfo();
+    try { info.ControlType = Convert.ToInt32(el.GetCurrentPropertyValue(30003)); } catch {}
+    try { var n = el.GetCurrentPropertyValue(30005); info.Name = n == null ? "" : n.ToString(); } catch { info.Name = ""; }
+    try { var v = el.GetCurrentPropertyValue(30045); info.Value = v == null ? "" : v.ToString(); } catch { info.Value = ""; }
+    try { var h = el.GetCurrentPropertyValue(30020); info.Handle = h == null ? 0L : Convert.ToInt64(h); } catch {}
+    try {
+      var r = el.GetCurrentPropertyValue(30001) as double[];
+      if (r != null && r.Length >= 4) {
+        info.Left = (int)Math.Round(r[0]);
+        info.Top = (int)Math.Round(r[1]);
+        info.Width = (int)Math.Round(r[2]);
+        info.Height = (int)Math.Round(r[3]);
+      }
+    } catch {}
+    return info;
+  }
+
+  public static List<XpcNodeInfo> ListTopWindows() {
+    EnsureUia();
+    var list = new List<XpcNodeInfo>();
+    var root = (IXpcEl)_uia.GetRootElement();
+    var c = _walker.GetFirstChildElement(root);
+    while (c != null) {
+      var info = ToInfo((IXpcEl)c);
+      if (info.Handle != 0 && !string.IsNullOrEmpty(info.Name)) list.Add(info);
+      c = _walker.GetNextSiblingElement(c);
+    }
+    return list;
+  }
+
+  public static List<XpcNodeInfo> WalkWindow(long hwnd, int maxNodes, int maxDepth) {
+    EnsureUia();
+    var list = new List<XpcNodeInfo>();
+    object rootObj = null;
+    try { rootObj = _uia.ElementFromHandle((IntPtr)hwnd); } catch { return list; }
+    if (rootObj == null) return list;
+    WalkRec((IXpcEl)rootObj, 0, maxDepth, maxNodes, list);
+    return list;
+  }
+
+  static void WalkRec(IXpcEl el, int depth, int maxDepth, int maxNodes, List<XpcNodeInfo> list) {
+    if (list.Count >= maxNodes || depth > maxDepth) return;
+    object c = null;
+    try { c = _walker.GetFirstChildElement(el); } catch { return; }
+    while (c != null && list.Count < maxNodes) {
+      var ce = (IXpcEl)c;
+      var info = ToInfo(ce);
+      list.Add(info);
+      WalkRec(ce, depth + 1, maxDepth, maxNodes, list);
+      try { c = _walker.GetNextSiblingElement(c); } catch { break; }
+    }
+  }
+}
+'@ -ReferencedAssemblies System.Windows.Forms
 
 $AppRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogsDir = Join-Path $AppRoot 'logs'
@@ -181,6 +325,453 @@ try {
     return $head
   }
 
+  # ---- 方案二：WPS Office / Excel COM 直读与实时标黄 ----
+  function Get-OfficeApps {
+    $found = @()
+    foreach ($progId in @('Ket.Application', 'Excel.Application', 'ET.Application')) {
+      try {
+        $app = [Runtime.InteropServices.Marshal]::GetActiveObject($progId)
+        if ($null -ne $app -and $app.Workbooks -and $app.Workbooks.Count -gt 0) {
+          $label = if ($progId -eq 'Excel.Application') { 'Microsoft Excel' } else { 'WPS 表格' }
+          $found += [PSCustomObject]@{ progId = $progId; label = $label; app = $app }
+        }
+      } catch {}
+    }
+    return $found
+  }
+
+  function Get-ColLetter {
+    param([int]$ColNum)
+    if ($ColNum -lt 1) { return 'A' }
+    $s = ''
+    $n = $ColNum
+    while ($n -gt 0) {
+      $rem = ($n - 1) % 26
+      $s = [char](65 + $rem) + $s
+      $n = [Math]::Floor(($n - 1) / 26)
+    }
+    return $s
+  }
+
+  function Invoke-OfficeList {
+    $apps = Get-OfficeApps
+    $items = New-Object System.Collections.ArrayList
+    $seenNames = @{}
+    foreach ($entry in $apps) {
+      $app = $entry.app
+      $count = $app.Workbooks.Count
+      for ($i = 1; $i -le $count; $i++) {
+        try {
+          $wb = $app.Workbooks.Item($i)
+          $wbName = [string]$wb.Name
+          $fullName = ''
+          try { $fullName = [string]$wb.FullName } catch {}
+          $key = "$($entry.label)|$wbName|$fullName"
+          if ($seenNames.ContainsKey($key)) { continue }
+          $seenNames[$key] = $true
+          $sheets = New-Object System.Collections.ArrayList
+          for ($s = 1; $s -le $wb.Worksheets.Count; $s++) {
+            [void]$sheets.Add([string]$wb.Worksheets.Item($s).Name)
+          }
+          $activeSheet = ''
+          try { $activeSheet = [string]$wb.ActiveSheet.Name } catch {}
+          [void]$items.Add([PSCustomObject]@{
+            progId = $entry.progId
+            appLabel = $entry.label
+            workbook = $wbName
+            fullName = $fullName
+            activeSheet = $activeSheet
+            sheets = @($sheets)
+          })
+        } catch {}
+      }
+    }
+    return @{ ok = $true; items = @($items) }
+  }
+
+  function Find-OfficeTarget {
+    param([string]$ProgId, [string]$WorkbookName, [string]$SheetName)
+    $apps = Get-OfficeApps
+    foreach ($entry in $apps) {
+      if ($ProgId -and $entry.progId -ne $ProgId) { continue }
+      $app = $entry.app
+      for ($i = 1; $i -le $app.Workbooks.Count; $i++) {
+        $wb = $app.Workbooks.Item($i)
+        if ([string]$wb.Name -eq $WorkbookName -or [string]$wb.FullName -eq $WorkbookName) {
+          $ws = $null
+          if ($SheetName) {
+            for ($s = 1; $s -le $wb.Worksheets.Count; $s++) {
+              if ([string]$wb.Worksheets.Item($s).Name -eq $SheetName) { $ws = $wb.Worksheets.Item($s); break }
+            }
+          }
+          if ($null -eq $ws) { $ws = $wb.ActiveSheet }
+          return [PSCustomObject]@{ app = $app; wb = $wb; ws = $ws }
+        }
+      }
+    }
+    return $null
+  }
+
+  function Invoke-OfficeRead {
+    param($Payload)
+    $target = Find-OfficeTarget -ProgId ([string]$Payload.progId) -WorkbookName ([string]$Payload.workbook) -SheetName ([string]$Payload.sheetName)
+    if ($null -eq $target) {
+      return @{ ok = $false; error = "找不到已打开的工作簿「$($Payload.workbook)」，请确认它仍在 WPS / Excel 中打开着" }
+    }
+    $ws = $target.ws
+    $ur = $ws.UsedRange
+    $firstRow = [int]$ur.Row
+    $firstCol = [int]$ur.Column
+    $lastRow = if ($ur.Rows.Count -gt 0) { $firstRow + [int]$ur.Rows.Count - 1 } else { 0 }
+    $lastCol = if ($ur.Columns.Count -gt 0) { $firstCol + [int]$ur.Columns.Count - 1 } else { 1 }
+    if ($lastRow -gt 5000) { $lastRow = 5000 }
+    if ($lastCol -gt 40) { $lastCol = 40 }
+    if ($lastCol -lt 1) { $lastCol = 1 }
+
+    $rows = New-Object System.Collections.ArrayList
+    if ($lastRow -gt 0) {
+      $endCol = Get-ColLetter -ColNum $lastCol
+      $vals = $ws.Range("A1:${endCol}${lastRow}").Value2
+      if ($lastRow -eq 1 -and $lastCol -eq 1) {
+        $v = if ($null -eq $vals) { '' } else { [string]$vals }
+        [void]$rows.Add(@($v))
+      } else {
+        for ($r = 1; $r -le $lastRow; $r++) {
+          $line = New-Object string[] $lastCol
+          for ($c = 1; $c -le $lastCol; $c++) {
+            $cellVal = $vals[$r, $c]
+            $line[$c - 1] = if ($null -eq $cellVal) { '' } else { [string]$cellVal }
+          }
+          [void]$rows.Add($line)
+        }
+      }
+    }
+    return @{
+      ok = $true
+      workbook = [string]$target.wb.Name
+      sheetName = [string]$ws.Name
+      totalRows = $lastRow
+      totalCols = $lastCol
+      rows = @($rows)
+    }
+  }
+
+  function Invoke-OfficeHighlight {
+    param($Payload)
+    $target = Find-OfficeTarget -ProgId ([string]$Payload.progId) -WorkbookName ([string]$Payload.workbook) -SheetName ([string]$Payload.sheetName)
+    if ($null -eq $target) {
+      return @{ ok = $false; error = "找不到已打开的工作簿「$($Payload.workbook)」，无法同步操作" }
+    }
+    $ws = $target.ws
+    $ur = $ws.UsedRange
+    $lastCol = if ($Payload.maxCols -and [int]$Payload.maxCols -gt 0) {
+      [int]$Payload.maxCols
+    } elseif ($ur.Columns.Count -gt 0) {
+      [int]$ur.Column + [int]$ur.Columns.Count - 1
+    } else { 1 }
+    if ($lastCol -lt 1) { $lastCol = 1 }
+    $endCol = Get-ColLetter -ColNum $lastCol
+    $mode = if ([string]$Payload.mode -eq 'restore') { 'restore' } else { 'highlight' }
+    $cnt = 0
+    foreach ($r in @($Payload.rows)) {
+      $rowNo = [int]$r
+      if ($rowNo -lt 1) { continue }
+      $rng = $ws.Range("A${rowNo}:${endCol}${rowNo}")
+      if ($mode -eq 'restore') {
+        $rng.Interior.ColorIndex = -4142
+      } else {
+        $rng.Interior.Color = 65535
+      }
+      $cnt++
+    }
+    return @{ ok = $true; mode = $mode; count = $cnt; sheetName = [string]$ws.Name }
+  }
+
+  # ---- 方案一：金山文档 UIAutomation 多标签页识别与自动接入 ----
+  function Get-KdocsWindows {
+    $tops = [XpcWinAuto]::ListTopWindows()
+    $results = New-Object System.Collections.ArrayList
+    foreach ($w in $tops) {
+      if ($w.Name -match '^(任务栏|Program Manager|Windows 输入体验|搜索栏|设置|微信|WorkBuddy|双表核对)') { continue }
+      $nodes = [XpcWinAuto]::WalkWindow($w.Handle, 280, 9)
+      $kdocsDocs = @($nodes | Where-Object { $_.ControlType -eq 50030 -and $_.Value -match 'kdocs\.cn/l/' })
+      if ($kdocsDocs.Count -eq 0) { continue }
+      $isClient = @($nodes | Where-Object { $_.ControlType -eq 50030 -and $_.Value -match 'app\.asar|docs\.wps\.cn' }).Count -gt 0
+
+      if ($isClient) {
+        $homeBtn = $nodes | Where-Object { $_.ControlType -eq 50000 -and $_.Name -eq '首页' } | Select-Object -First 1
+        if ($homeBtn) {
+          $homeCy = $homeBtn.Top + ($homeBtn.Height / 2.0)
+          $skipNames = @('首页','应用中心','消息中心','头像入口','最小化','最大化','关闭','新建','+')
+          $tabs = @($nodes | Where-Object {
+            $_.ControlType -eq 50000 -and
+            $_.Name -and
+            ($skipNames -notcontains $_.Name) -and
+            $_.Width -gt 30 -and
+            ([Math]::Abs(($_.Top + ($_.Height / 2.0)) - $homeCy) -le 18)
+          })
+          if ($tabs.Count -gt 0) {
+            foreach ($tb in $tabs) {
+              [void]$results.Add([PSCustomObject]@{
+                handle = $w.Handle
+                tabName = $tb.Name
+                title = $tb.Name
+                source = '金山文档客户端'
+                active = ($tb.Name -eq $w.Name)
+              })
+            }
+            continue
+          }
+        }
+      }
+
+      $docNode = $kdocsDocs | Select-Object -First 1
+      $title = if ($docNode.Name) { $docNode.Name } else { $w.Name }
+      [void]$results.Add([PSCustomObject]@{
+        handle = $w.Handle
+        tabName = ''
+        title = $title
+        source = if ($isClient) { '金山文档客户端' } else { '浏览器网页版' }
+        active = $true
+      })
+    }
+    return @{ ok = $true; windows = @($results) }
+  }
+
+  function Find-UiaNode {
+    param([long]$Hwnd, [string]$Name, [int]$ControlType = -1, [string]$MatchPrefix = '')
+    $nodes = [XpcWinAuto]::WalkWindow($Hwnd, 500, 12)
+    foreach ($n in $nodes) {
+      if ($ControlType -ge 0 -and $n.ControlType -ne $ControlType) { continue }
+      if ($Name -and $n.Name -ne $Name) { continue }
+      if ($MatchPrefix -and -not $n.Name.StartsWith($MatchPrefix)) { continue }
+      if ($n.Width -gt 0 -and $n.Height -gt 0) { return $n }
+    }
+    return $null
+  }
+
+  function Wait-UiaNode {
+    param([long]$Hwnd, [string]$Name, [int]$ControlType = -1, [string]$MatchPrefix = '', [int]$TimeoutMs = 4500)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+      $found = Find-UiaNode -Hwnd $Hwnd -Name $Name -ControlType $ControlType -MatchPrefix $MatchPrefix
+      if ($found) { return $found }
+      Start-Sleep -Milliseconds 180
+    }
+    return $null
+  }
+
+  function Click-UiaNode {
+    param($Node)
+    $cx = [int]($Node.Left + ($Node.Width / 2))
+    $cy = [int]($Node.Top + ($Node.Height / 2))
+    [XpcWinAuto]::ClickAt($cx, $cy)
+  }
+
+  function Get-ClipboardTextSafe {
+    try { return [System.Windows.Forms.Clipboard]::GetText() } catch { return '' }
+  }
+
+  function Set-ClipboardTextSafe {
+    param([string]$Text)
+    try {
+      if ([string]::IsNullOrEmpty($Text)) { [System.Windows.Forms.Clipboard]::Clear() }
+      else { [System.Windows.Forms.Clipboard]::SetText($Text) }
+    } catch {}
+  }
+
+  function Invoke-KdocsAutoConnect {
+    param($Payload)
+    $hwnd = [long]$Payload.handle
+    $tabName = [string]$Payload.tabName
+    $scriptText = [string]$Payload.scriptText
+    $existingToken = [string]$Payload.existingToken
+    if ($hwnd -le 0) {
+      return @{ ok = $false; error = '请先选择一个已打开的金山文档窗口' }
+    }
+
+    $backupClip = Get-ClipboardTextSafe
+    try {
+      [XpcWinAuto]::FocusWindow($hwnd)
+      Start-Sleep -Milliseconds 300
+      $dpi = [XpcWinAuto]::GetWindowDpiScale($hwnd)
+
+      if ($tabName) {
+        $tabNode = Find-UiaNode -Hwnd $hwnd -Name $tabName -ControlType 50000
+        if ($tabNode) {
+          Click-UiaNode $tabNode
+          Start-Sleep -Milliseconds 700
+        }
+      }
+
+      # 1. 打开 效率 -> 高级开发 -> AirScript脚本编辑器
+      $effBtn = Wait-UiaNode -Hwnd $hwnd -Name '效率' -ControlType 50000 -TimeoutMs 2500
+      if (-not $effBtn) {
+        return @{ ok = $false; error = '没找到「效率」菜单，请确认当前打开的是金山文档表格（不是微信小程序或首页列表）' }
+      }
+      Click-UiaNode $effBtn
+      Start-Sleep -Milliseconds 400
+
+      $advBtn = Wait-UiaNode -Hwnd $hwnd -Name '高级开发' -ControlType 50000 -TimeoutMs 2500
+      if (-not $advBtn) {
+        return @{ ok = $false; error = '点击「效率」后未找到「高级开发」按钮' }
+      }
+      Click-UiaNode $advBtn
+      Start-Sleep -Milliseconds 400
+
+      $airBtn = Wait-UiaNode -Hwnd $hwnd -Name 'AirScript脚本编辑器' -TimeoutMs 2500
+      if (-not $airBtn) {
+        return @{ ok = $false; error = '未找到「AirScript脚本编辑器」入口' }
+      }
+      Click-UiaNode $airBtn
+
+      # 等待脚本编辑器加载
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $createBtn = $null
+      $existingPair = $null
+      while ($sw.ElapsedMilliseconds -lt 6000) {
+        $nodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
+        $existingPair = $nodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
+        $createBtn = $nodes | Where-Object { $_.Name -eq '创建脚本' -and $_.ControlType -eq 50000 -and $_.Width -gt 0 } | Select-Object -First 1
+        if ($existingPair -or $createBtn) { break }
+        Start-Sleep -Milliseconds 220
+      }
+
+      if (-not $existingPair) {
+        if (-not $createBtn) {
+          return @{ ok = $false; error = 'AirScript 编辑器加载超时，请确认表格处于联网可编辑状态' }
+        }
+        Click-UiaNode $createBtn
+        $sharedItem = Wait-UiaNode -Hwnd $hwnd -Name '文档共享脚本' -TimeoutMs 2500
+        if (-not $sharedItem) {
+          return @{ ok = $false; error = '未找到「文档共享脚本」选项（可能当前账号没有该文档的编辑权限）' }
+        }
+        Click-UiaNode $sharedItem
+        Start-Sleep -Milliseconds 800
+
+        $nameBox = Wait-UiaNode -Hwnd $hwnd -Name '新建脚本' -ControlType 50004 -TimeoutMs 2500
+        if ($nameBox) {
+          Click-UiaNode $nameBox
+          Start-Sleep -Milliseconds 120
+        }
+        Set-ClipboardTextSafe 'pair-check'
+        [XpcWinAuto]::SendKeysText('^a')
+        Start-Sleep -Milliseconds 80
+        [XpcWinAuto]::SendKeysText('^v')
+        Start-Sleep -Milliseconds 100
+        [XpcWinAuto]::SendKeysText('{ENTER}')
+        Start-Sleep -Milliseconds 500
+
+        $editor = Wait-UiaNode -Hwnd $hwnd -MatchPrefix '编辑器内容' -TimeoutMs 3000
+        if (-not $editor) {
+          return @{ ok = $false; error = '未定位到 AirScript 代码编辑器区域' }
+        }
+        Click-UiaNode $editor
+        Start-Sleep -Milliseconds 180
+        Set-ClipboardTextSafe $scriptText
+        [XpcWinAuto]::SendKeysText('^a')
+        Start-Sleep -Milliseconds 100
+        [XpcWinAuto]::SendKeysText('^v')
+        Start-Sleep -Milliseconds 280
+        [XpcWinAuto]::SendKeysText('^s')
+        Start-Sleep -Milliseconds 1600
+      } else {
+        Click-UiaNode $existingPair
+        Start-Sleep -Milliseconds 300
+      }
+
+      # 2. 找到 pair-check 并点击右侧 "..." -> "复制脚本webhook"
+      $nodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
+      $pairNode = $nodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
+      if (-not $pairNode) {
+        return @{ ok = $false; error = '未能在脚本列表中定位到 pair-check' }
+      }
+      $pairCy = [int]($pairNode.Top + ($pairNode.Height / 2))
+      # 优先找同行里的 "..." 节点；找不到则用相对坐标（pair-check 卡片右侧）
+      $dotsNode = $nodes | Where-Object {
+        ($_.Name -eq '...' -or $_.Name -eq '···' -or $_.Name -eq '更多') -and
+        $_.Width -gt 0 -and
+        ([Math]::Abs(($_.Top + ($_.Height / 2)) - $pairCy) -le 24)
+      } | Select-Object -First 1
+
+      if ($dotsNode) {
+        Click-UiaNode $dotsNode
+      } else {
+        $dotsX = [int]($pairNode.Left + [Math]::Round(138 * $dpi))
+        [XpcWinAuto]::ClickAt($dotsX, $pairCy)
+      }
+
+      $copyWhItem = Wait-UiaNode -Hwnd $hwnd -Name '复制脚本webhook' -TimeoutMs 2500
+      if (-not $copyWhItem) {
+        return @{ ok = $false; error = '未能打开「复制脚本webhook」菜单' }
+      }
+      Set-ClipboardTextSafe ''
+      Click-UiaNode $copyWhItem
+      Start-Sleep -Milliseconds 350
+      $webhook = (Get-ClipboardTextSafe).Trim()
+      if ($webhook -notmatch '^https://(www\.)?kdocs\.cn/api/v3/ide/file/') {
+        return @{ ok = $false; error = "未能获取到有效的 Webhook 地址（剪贴板内容：$webhook）" }
+      }
+
+      # 3. 获取或复用 AirScript-Token
+      $token = $existingToken.Trim()
+      $reusedToken = $true
+      if ([string]::IsNullOrWhiteSpace($token)) {
+        $reusedToken = $false
+        $bugBtn = Wait-UiaNode -Hwnd $hwnd -Name 'bug' -ControlType 50000 -TimeoutMs 2000
+        if (-not $bugBtn) {
+          return @{ ok = $false; error = '已拿到 Webhook，但未能定位「脚本令牌」按钮' }
+        }
+        $tokX = [int](($bugBtn.Left + ($bugBtn.Width / 2)) + [Math]::Round(117 * $dpi))
+        $tokY = [int]($bugBtn.Top + ($bugBtn.Height / 2))
+        [XpcWinAuto]::ClickAt($tokX, $tokY)
+
+        $ackBox = Wait-UiaNode -Hwnd $hwnd -Name '我已知晓' -TimeoutMs 2500
+        if ($ackBox) {
+          Click-UiaNode $ackBox
+          Start-Sleep -Milliseconds 200
+          $createTok = Wait-UiaNode -Hwnd $hwnd -Name '创建脚本令牌' -TimeoutMs 2000
+          if ($createTok) {
+            Click-UiaNode $createTok
+            Start-Sleep -Milliseconds 500
+          }
+        }
+        $copyTok = Wait-UiaNode -Hwnd $hwnd -Name '复制脚本令牌' -TimeoutMs 3000
+        if (-not $copyTok) {
+          return @{ ok = $false; error = '已拿到 Webhook，但「复制脚本令牌」未出现（可能需要手动确认安全提示）' }
+        }
+        Set-ClipboardTextSafe ''
+        Click-UiaNode $copyTok
+        Start-Sleep -Milliseconds 300
+        $token = (Get-ClipboardTextSafe).Trim()
+        if ([string]::IsNullOrWhiteSpace($token)) {
+          return @{ ok = $false; error = '已拿到 Webhook，但未能从剪贴板读到脚本令牌' }
+        }
+      }
+
+      # 4. 尝试关闭 AirScript 脚本编辑器弹窗，露出表格
+      $scriptDoc = Find-UiaNode -Hwnd $hwnd -Name '金山文档-script' -ControlType 50030
+      if ($scriptDoc) {
+        $closeX = [int]($scriptDoc.Left + $scriptDoc.Width - [Math]::Round(24 * $dpi))
+        $closeY = [int]($scriptDoc.Top - [Math]::Round(88 * $dpi))
+        if ($closeY -gt 0) {
+          [XpcWinAuto]::ClickAt($closeX, $closeY)
+          Start-Sleep -Milliseconds 200
+        }
+      }
+
+      return @{
+        ok = $true
+        webhook = $webhook
+        token = $token
+        reusedToken = $reusedToken
+        docTitle = if ($tabName) { $tabName } else { '金山云端表' }
+      }
+    } finally {
+      Set-ClipboardTextSafe $backupClip
+    }
+  }
+
   $listener = New-Object System.Net.HttpListener
   $listener.Prefixes.Add($ListenUrl)
   $listener.Start()
@@ -206,25 +797,53 @@ try {
         }
 
         if ($method -eq 'GET' -and $path -eq '/health') {
-          Send-JsonResponse -Resp $resp -StatusCode 200 -Object @{ ok = $true; version = $BridgeVersion }
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object @{
+            ok = $true
+            version = $BridgeVersion
+            capabilities = @('kdocs', 'office', 'kdocs_auto')
+          }
           continue
         }
 
-        if ($method -eq 'POST' -and $path -eq '/kdocs') {
+        if ($method -eq 'GET' -and $path -eq '/office/list') {
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OfficeList)
+          continue
+        }
+
+        if ($method -eq 'GET' -and $path -eq '/kdocs/windows') {
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-KdocsWindows)
+          continue
+        }
+
+        if ($method -eq 'POST') {
           $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
           $bodyText = $reader.ReadToEnd()
           $reader.Dispose()
-
           $payload = $bodyText | ConvertFrom-Json
-          $argv = if ($null -ne $payload.argv) { $payload.argv } else { @{} }
-          $result = Invoke-KdocsAirScript -Webhook ([string]$payload.webhook) -Token ([string]$payload.token) -Argv $argv
-          Send-JsonResponse -Resp $resp -StatusCode 200 -Object $result
-          continue
+
+          if ($path -eq '/kdocs') {
+            $argv = if ($null -ne $payload.argv) { $payload.argv } else { @{} }
+            $result = Invoke-KdocsAirScript -Webhook ([string]$payload.webhook) -Token ([string]$payload.token) -Argv $argv
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object $result
+            continue
+          }
+          if ($path -eq '/office/read') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OfficeRead -Payload $payload)
+            continue
+          }
+          if ($path -eq '/office/highlight') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OfficeHighlight -Payload $payload)
+            continue
+          }
+          if ($path -eq '/kdocs/auto-connect') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsAutoConnect -Payload $payload)
+            continue
+          }
         }
 
         Send-JsonResponse -Resp $resp -StatusCode 404 -Object @{ ok = $false; error = 'Not Found' }
       } catch {
-        Write-BridgeLog "Request error: $($_.Exception.Message)"
+        Write-BridgeLog "Request error ($($req.Url.AbsolutePath)): $($_.Exception.Message)"
         try {
           Send-JsonResponse -Resp $resp -StatusCode 200 -Object @{ ok = $false; error = $_.Exception.Message }
         } catch {}
