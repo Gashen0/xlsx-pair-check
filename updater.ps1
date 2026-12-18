@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.5.1'
+$LocalUpdaterVersion = '2.5.2'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -226,34 +226,133 @@ function Resolve-AssetUrl {
     $taggedBase = $cleanBase -replace '/main$', "/$Tag"
     return "$taggedBase/$RelFile"
   }
-  return "$cleanBase/$RelFile?t=$Ts"
+  return "$cleanBase/${RelFile}?t=$Ts"
+}
+
+function Wait-UiTask {
+  param([System.Threading.Tasks.Task]$Task, [int]$TimeoutMs, [scriptblock]$ShouldAbort)
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread)
+  if ($disp) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
+    $timer.Interval = [TimeSpan]::FromMilliseconds(25)
+    $timer.Tag = [PSCustomObject]@{
+      Task = $Task
+      Frame = $frame
+      Sw = $sw
+      TimeoutMs = $TimeoutMs
+      ShouldAbort = $ShouldAbort
+    }
+    $timer.Add_Tick({
+      param($sender, $e)
+      $st = $sender.Tag
+      if ($st.Task.IsCompleted -or ($st.TimeoutMs -gt 0 -and $st.Sw.ElapsedMilliseconds -ge $st.TimeoutMs)) {
+        $sender.Stop()
+        $st.Frame.Continue = $false
+        return
+      }
+      if ($st.ShouldAbort -and (& $st.ShouldAbort)) {
+        $sender.Stop()
+        $st.Frame.Continue = $false
+      }
+    })
+    $timer.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    $timer.Stop()
+  } else {
+    while (-not $Task.IsCompleted -and ($TimeoutMs -le 0 -or $sw.ElapsedMilliseconds -lt $TimeoutMs)) {
+      if ($ShouldAbort -and (& $ShouldAbort)) { break }
+      Start-Sleep -Milliseconds 30
+    }
+  }
+  return $Task.IsCompleted
+}
+
+function Wait-UiDecision {
+  param([scriptblock]$IsDone)
+  $frame = New-Object System.Windows.Threading.DispatcherFrame
+  $script:DecisionFrame = $frame
+  try {
+    if (-not (& $IsDone)) {
+      [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    }
+  } finally {
+    $script:DecisionFrame = $null
+  }
+}
+
+function Pause-UiNonBlocking {
+  param([int]$Milliseconds)
+  $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread)
+  if (-not $disp) { Start-Sleep -Milliseconds $Milliseconds; return }
+  $frame = New-Object System.Windows.Threading.DispatcherFrame
+  $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
+  $timer.Interval = [TimeSpan]::FromMilliseconds($Milliseconds)
+  $timer.Tag = $frame
+  $timer.Add_Tick({
+    param($sender, $e)
+    $sender.Stop()
+    $sender.Tag.Continue = $false
+  })
+  $timer.Start()
+  [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+  $timer.Stop()
 }
 
 function Invoke-FastDownload {
-  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [scriptblock]$OnProgress)
+  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [long]$ExpectedSize = 0, [scriptblock]$OnProgress = $null)
   $req = New-HttpRequest -Url $Url -TimeoutSec $TimeoutSec
   $resp = $null
   $inStream = $null
   $outStream = $null
   try {
-    $resp = $req.GetResponse()
+    $respTask = $req.GetResponseAsync()
+    $okConn = Wait-UiTask -Task $respTask -TimeoutMs ($TimeoutSec * 1000) -ShouldAbort $null
+    if (-not $okConn) {
+      try { $req.Abort() } catch {}
+      throw "连接更新源超时 (${TimeoutSec}s)"
+    }
+    if ($respTask.IsFaulted) {
+      throw $respTask.Exception.GetBaseException()
+    }
+    $resp = $respTask.Result
     $total = [long]$resp.ContentLength
+    $effectiveTotal = if ($total -gt 0) { $total } elseif ($ExpectedSize -gt 0) { $ExpectedSize } else { 0 }
     $inStream = $resp.GetResponseStream()
     $outStream = [System.IO.File]::Create($OutFile)
     $buf = New-Object byte[] 65536
     $done = [long]0
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $lastMs = [long]0
-    while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+    $lastDone = [long]0
+    $speedBps = [double]0
+    while ($true) {
+      $readTask = $inStream.ReadAsync($buf, 0, $buf.Length)
+      $okRead = Wait-UiTask -Task $readTask -TimeoutMs ($TimeoutSec * 1000) -ShouldAbort $null
+      if (-not $okRead) {
+        try { $req.Abort() } catch {}
+        throw "下载数据流超时 (${TimeoutSec}s)"
+      }
+      if ($readTask.IsFaulted) {
+        throw $readTask.Exception.GetBaseException()
+      }
+      $read = [int]$readTask.Result
+      if ($read -le 0) { break }
       $outStream.Write($buf, 0, $read)
       $done += $read
       $nowMs = $sw.ElapsedMilliseconds
-      if (($nowMs - $lastMs) -ge 120) {
+      if (($nowMs - $lastMs) -ge 100) {
+        $dtSec = [Math]::Max(0.05, ($nowMs - $lastMs) / 1000.0)
+        $instBps = ($done - $lastDone) / $dtSec
+        $speedBps = if ($speedBps -gt 0) { ($speedBps * 0.65) + ($instBps * 0.35) } else { $instBps }
         $lastMs = $nowMs
-        if ($OnProgress) { & $OnProgress $done $total }
+        $lastDone = $done
+        if ($OnProgress) { & $OnProgress $done $effectiveTotal ([long]$speedBps) }
       }
     }
-    if ($OnProgress) { & $OnProgress $done $total }
+    $avgBps = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [long]($done / $sw.Elapsed.TotalSeconds) } else { [long]$speedBps }
+    if ($OnProgress) { & $OnProgress $done $effectiveTotal $avgBps }
   } finally {
     if ($outStream) { $outStream.Dispose() }
     if ($inStream) { $inStream.Dispose() }
@@ -262,15 +361,19 @@ function Invoke-FastDownload {
 }
 
 function Download-VerifiedAsset {
-  param([string[]]$Mirrors, [string]$Tag, [string]$RelFile, [string]$ExpectedSha, [string]$DestPath, [int]$TimeoutSec, [scriptblock]$OnProgress)
+  param([string[]]$Mirrors, [string]$Tag, [string]$RelFile, [string]$ExpectedSha, [string]$DestPath, [int]$TimeoutSec, [scriptblock]$OnProgress, [long]$ExpectedSize = 0, [scriptblock]$OnStatus = $null)
   $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $expected = ([string]$ExpectedSha).ToLowerInvariant()
+  $idx = 0
+  $totalMirrors = $Mirrors.Count
   foreach ($m in $Mirrors) {
+    $idx++
+    if ($OnStatus) { & $OnStatus $idx $totalMirrors $m }
     $url = Resolve-AssetUrl -BaseUrl $m -Tag $Tag -RelFile $RelFile -Ts $ts
     $tmpFile = Join-Path $env:TEMP ("xlsx_pair_check_" + [Guid]::NewGuid().ToString('N') + ".tmp")
     Write-Log "尝试下载 ${RelFile}: $url"
     try {
-      Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -OnProgress $OnProgress
+      Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -ExpectedSize $ExpectedSize -OnProgress $OnProgress
       $actual = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
       if ($actual -ne $expected) {
         throw "SHA-256 校验失败 (expected=$expected, actual=$actual)"
@@ -315,17 +418,56 @@ function Check-MirrorsParallel {
 
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $limitMs = ($TimeoutSec * 1000) + 600
-  while ($sw.ElapsedMilliseconds -lt $limitMs) {
-    if ($OnTick) {
-      $keepGoing = & $OnTick
-      if ($keepGoing -eq $false) {
-        foreach ($j in $jobs) { try { $j.req.Abort() } catch {} }
-        return $null
-      }
+  $aborted = $false
+  $disp = if ($OnTick) { [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread) } else { $null }
+  if ($disp) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
+    $timer.Interval = [TimeSpan]::FromMilliseconds(25)
+    $timer.Tag = [PSCustomObject]@{
+      Jobs = $jobs
+      Frame = $frame
+      Sw = $sw
+      LimitMs = $limitMs
+      OnTick = $OnTick
+      Aborted = $false
     }
-    $pendingCount = @($jobs | Where-Object { -not $_.task.IsCompleted }).Count
-    if ($pendingCount -eq 0) { break }
-    Start-Sleep -Milliseconds 35
+    $timer.Add_Tick({
+      param($sender, $e)
+      $st = $sender.Tag
+      if ($st.OnTick) {
+        $keepGoing = & $st.OnTick
+        if ($keepGoing -eq $false) {
+          $st.Aborted = $true
+          $sender.Stop()
+          $st.Frame.Continue = $false
+          return
+        }
+      }
+      $pendingCount = @($st.Jobs | Where-Object { -not $_.task.IsCompleted }).Count
+      if ($pendingCount -eq 0 -or $st.Sw.ElapsedMilliseconds -ge $st.LimitMs) {
+        $sender.Stop()
+        $st.Frame.Continue = $false
+      }
+    })
+    $timer.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    $timer.Stop()
+    $aborted = [bool]$timer.Tag.Aborted
+  } else {
+    while ($sw.ElapsedMilliseconds -lt $limitMs) {
+      if ($OnTick) {
+        $keepGoing = & $OnTick
+        if ($keepGoing -eq $false) { $aborted = $true; break }
+      }
+      $pendingCount = @($jobs | Where-Object { -not $_.task.IsCompleted }).Count
+      if ($pendingCount -eq 0) { break }
+      Start-Sleep -Milliseconds 35
+    }
+  }
+  if ($aborted) {
+    foreach ($j in $jobs) { try { $j.req.Abort() } catch {} }
+    return $null
   }
 
   $candidates = @()
@@ -719,13 +861,18 @@ try {
   $script:WantUpdate = $false
   $script:Cancelled = $false
   $script:IsDownloading = $false
+  $script:DecisionFrame = $null
 
   $wireDialogEvents = {
     param($dlg)
-    $dlg.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
+    $dlg.BtnUpdate.Add_Click({
+      $script:WantUpdate = $true
+      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
+    })
     $closeHandler = {
       if ($script:IsDownloading) { return }
       $script:Cancelled = $true
+      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
       $dlg.Window.Close()
     }
     $dlg.BtnCancel.Add_Click($closeHandler)
@@ -733,6 +880,10 @@ try {
     $dlg.Window.Add_Closing({
       if ($script:IsDownloading) { $_.Cancel = $true; return }
       if (-not $script:WantUpdate) { $script:Cancelled = $true }
+      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
+    })
+    $dlg.Window.Add_Closed({
+      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
     })
   }
 
@@ -748,7 +899,6 @@ try {
 
     Write-Log "手动检查更新，当前本地版本: v$($state.current)"
     $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick {
-      Pump-Ui
       return (-not $script:Cancelled -and $ui.Window.IsVisible)
     }
     if ($null -eq $candidates) { exit 0 }
@@ -766,10 +916,7 @@ try {
       $ui.Status.Text = "暂时连不上更新服务器（本地 v$($state.current) 可继续使用）"
       $ui.Notes.Text = '请确认网络连接后重试，或点击「关闭」继续使用当前本地版本。'
       $ui.BtnCancel.Content = '关闭'
-      while ($ui.Window.IsVisible -and -not $script:Cancelled) {
-        Pump-Ui
-        Start-Sleep -Milliseconds 40
-      }
+      Wait-UiDecision { -not $ui.Window.IsVisible -or $script:Cancelled }
     }
     exit 0
   }
@@ -783,8 +930,14 @@ try {
   $bestTag = if ($bestManifest.tag) { [string]$bestManifest.tag } else { '' }
   $downloadMirrors = Build-DownloadMirrors -Candidates $candidates -Config $config -BestVer $bestVer -BestTag $bestTag
 
+  if ($ui) {
+    $ui.Status.Text = '正在同步更新组件…'
+    $ui.Prog.IsIndeterminate = $true
+    Pump-Ui
+  }
   Sync-ConfigAndUpdater -BestManifest $bestManifest -DownloadMirrors $downloadMirrors -BestTag $bestTag `
     -ConfigRef ([ref]$config) -DownloadTimeoutSec $downloadTimeoutSec -SkipSelf ([bool]$SkipSelfUpdate)
+  if ($ui) { $ui.Prog.IsIndeterminate = $false }
 
   $needUpdate = [string]::IsNullOrWhiteSpace($state.current) -or ((Compare-SemVer $bestVer $state.current) -gt 0) -or (-not $localHtml) -or (-not (Test-Path $localHtml))
 
@@ -799,10 +952,7 @@ try {
       $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '当前版本为最新稳定版。' }
       $ui.Notes.Text = "当前版本：v$($state.current)`n`n版本说明：`n$noteStr"
       $ui.BtnCancel.Content = '关闭'
-      while ($ui.Window.IsVisible -and -not $script:Cancelled) {
-        Pump-Ui
-        Start-Sleep -Milliseconds 40
-      }
+      Wait-UiDecision { -not $ui.Window.IsVisible -or $script:Cancelled }
     }
     exit 0
   }
@@ -819,7 +969,8 @@ try {
   $ui.Prog.IsIndeterminate = $false
   $ui.Prog.Value = 0
   $ui.Pct.Text = ''
-  $sizeMb = if ($bestManifest.size) { [Math]::Round(([double]$bestManifest.size) / 1MB, 1) } else { 9.5 }
+  $expectedHtmlSize = if ($bestManifest.size) { [long]$bestManifest.size } else { 0 }
+  $sizeMb = if ($expectedHtmlSize -gt 0) { [Math]::Round(([double]$expectedHtmlSize) / 1MB, 1) } else { 9.5 }
   $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '性能优化与体验改进' }
   $ui.VerPill.Text = if ($state.current) { "v$($state.current) -> v$bestVer" } else { "v$bestVer" }
   $ui.Status.Text = "发现新版本 v$bestVer（约 ${sizeMb} MB）"
@@ -828,10 +979,7 @@ try {
   $ui.BtnUpdate.IsEnabled = $true
   $ui.BtnCancel.Content = '暂不更新'
 
-  while ($ui.Window.IsVisible -and -not $script:WantUpdate -and -not $script:Cancelled) {
-    Pump-Ui
-    Start-Sleep -Milliseconds 40
-  }
+  Wait-UiDecision { -not $ui.Window.IsVisible -or $script:WantUpdate -or $script:Cancelled }
 
   if ($script:Cancelled -or -not $script:WantUpdate -or -not $ui.Window.IsVisible) {
     Write-Log "用户选择暂不更新，保留本地 v$($state.current)"
@@ -842,45 +990,59 @@ try {
   $ui.BtnUpdate.IsEnabled = $false
   $ui.BtnCancel.IsEnabled = $false
   $ui.BtnClose.IsEnabled = $false
+  $ui.Prog.IsIndeterminate = $true
   $ui.Status.Text = "正在连接国内加速源准备下载 v$bestVer…"
-  $ui.Pct.Text = '0%'
+  $ui.Pct.Text = '连接中…'
   Pump-Ui
 
   $relFile = if ($bestManifest.file) { [string]$bestManifest.file } else { 'index.html' }
   $targetDir = Join-Path $VersionsDir $bestVer
   $targetHtml = Join-Path $targetDir 'index.html'
-  $progressCb = {
-    param($done, $total)
+  $statusCb = {
+    param($idx, $totalMirrors, $mirrorUrl)
     try {
+      $ui.Prog.IsIndeterminate = $true
+      $ui.Status.Text = "正在连接加速源 ($idx/$totalMirrors)…"
+      $ui.Pct.Text = '连接中…'
+    } catch {}
+  }
+  $progressCb = {
+    param($done, $total, $speedBps)
+    try {
+      if ($ui.Prog.IsIndeterminate) { $ui.Prog.IsIndeterminate = $false }
       $mb = [Math]::Round($done / 1MB, 1)
+      $speedStr = if ($speedBps -ge 1048576) {
+        "{0:N1} MB/s" -f ($speedBps / 1MB)
+      } elseif ($speedBps -gt 0) {
+        "{0} KB/s" -f [Math]::Max(1, [int]($speedBps / 1024))
+      } else { '' }
       if ($total -gt 0) {
         $pct = [Math]::Min(100, [int](($done * 100) / $total))
+        $totalMb = [Math]::Round($total / 1MB, 1)
         $ui.Prog.Value = $pct
-        $ui.Pct.Text = "$pct% · ${mb} MB"
+        $ui.Pct.Text = if ($speedStr) { "$pct% · ${mb}/${totalMb} MB · $speedStr" } else { "$pct% · ${mb}/${totalMb} MB" }
         $ui.Status.Text = "正在下载新版本 v$bestVer…"
       } else {
-        $ui.Pct.Text = "${mb} MB"
+        $ui.Pct.Text = if ($speedStr) { "${mb} MB · $speedStr" } else { "${mb} MB" }
         $ui.Status.Text = "正在下载新版本 v$bestVer…"
       }
-      Pump-Ui
     } catch {}
   }
 
   $usedMirror = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile $relFile `
-    -ExpectedSha $bestManifest.sha256 -DestPath $targetHtml -TimeoutSec $downloadTimeoutSec -OnProgress $progressCb
+    -ExpectedSha $bestManifest.sha256 -DestPath $targetHtml -TimeoutSec $downloadTimeoutSec -OnProgress $progressCb `
+    -ExpectedSize $expectedHtmlSize -OnStatus $statusCb
   $script:IsDownloading = $false
 
   if (-not $usedMirror) {
+    $ui.Prog.IsIndeterminate = $false
     $ui.Prog.Value = 0
     $ui.Pct.Text = '失败'
     $ui.Status.Text = '下载失败，原版本不受影响，仍可继续使用'
     $ui.BtnCancel.IsEnabled = $true
     $ui.BtnClose.IsEnabled = $true
     $ui.BtnCancel.Content = '关闭'
-    while ($ui.Window.IsVisible -and -not $script:Cancelled) {
-      Pump-Ui
-      Start-Sleep -Milliseconds 40
-    }
+    Wait-UiDecision { -not $ui.Window.IsVisible -or $script:Cancelled }
     exit 1
   }
 
@@ -932,8 +1094,7 @@ try {
   $ui.Prog.Value = 100
   $ui.Pct.Text = '100%'
   $ui.Status.Text = "更新完成！老版本已清理，正在打开 v$bestVer…"
-  Pump-Ui
-  Start-Sleep -Milliseconds 850
+  Pause-UiNonBlocking -Milliseconds 550
   $ui.Window.Close()
 
   Launch-AppHtml -HtmlPath $targetHtml
