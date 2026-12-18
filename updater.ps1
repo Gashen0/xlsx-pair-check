@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.2.0'
+$LocalUpdaterVersion = '2.3.1'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -194,137 +194,15 @@ function Download-VerifiedAsset {
   return $null
 }
 
-Ensure-ProtocolRegistered
-
-$state = if (Test-Path $CurrentPath) {
-  Get-Content -Raw -Encoding UTF8 $CurrentPath | ConvertFrom-Json
-} else {
-  [PSCustomObject]@{ current = ''; previous = ''; updated_at = ''; source_mirror = '' }
-}
-
-$localHtml = if ($state.current) { Join-Path (Join-Path $VersionsDir $state.current) 'index.html' } else { '' }
-if (-not $localHtml -or -not (Test-Path $localHtml)) {
-  $fallback = Get-ChildItem -Path $VersionsDir -Filter 'index.html' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($fallback) {
-    $localHtml = $fallback.FullName
-  }
-}
-
-# Fast path: normal launch opens local version immediately with zero network wait
-if (-not $CheckUpdate -and $localHtml -and (Test-Path $localHtml)) {
-  Launch-AppHtml -HtmlPath $localHtml
-  exit 0
-}
-
-# Update-check path: show UI, query all mirrors in parallel, show release notes & progress bar
-$mutexCreated = $false
-$mutex = New-Object System.Threading.Mutex($false, 'Local\XlsxPairCheck_Updater_Mutex', [ref]$mutexCreated)
-$hasLock = $false
-$form = $null
-try {
-  try {
-    $hasLock = $mutex.WaitOne(1500)
-  } catch [System.Threading.AbandonedMutexException] {
-    $hasLock = $true
-  }
-  if (-not $hasLock) {
-    Write-Log "已有检查更新窗口正在运行，本次退出"
-    exit 0
-  }
-
-  $config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
-  $timeoutSec = if ($config.timeoutSec) { [int]$config.timeoutSec } else { 4 }
-  $downloadTimeoutSec = if ($config.downloadTimeoutSec) { [int]$config.downloadTimeoutSec } else { 60 }
-
-  Add-Type -AssemblyName System.Windows.Forms
-  Add-Type -AssemblyName System.Drawing
-  [System.Windows.Forms.Application]::EnableVisualStyles()
-
-  $form = New-Object System.Windows.Forms.Form
-  $form.Text = '双表核对 · 检查更新'
-  $form.Size = New-Object System.Drawing.Size(470, 320)
-  $form.StartPosition = 'CenterScreen'
-  $form.FormBorderStyle = 'FixedDialog'
-  $form.MaximizeBox = $false
-  $form.MinimizeBox = $false
-  $form.TopMost = $true
-  $form.BackColor = [System.Drawing.Color]::White
-  $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
-  $icoLocal = Join-Path $AppRoot 'app.ico'
-  if (Test-Path $icoLocal) {
-    try { $form.Icon = New-Object System.Drawing.Icon($icoLocal) } catch {}
-  }
-
-  $lblTitle = New-Object System.Windows.Forms.Label
-  $lblTitle.Text = '双表核对 · 版本更新'
-  $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
-  $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(20, 37, 59)
-  $lblTitle.Location = New-Object System.Drawing.Point(20, 16)
-  $lblTitle.Size = New-Object System.Drawing.Size(420, 26)
-  $form.Controls.Add($lblTitle)
-
-  $lblStatus = New-Object System.Windows.Forms.Label
-  $lblStatus.Text = "正在并发检测 $($config.mirrors.Count) 个国内更新源…"
-  $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
-  $lblStatus.Location = New-Object System.Drawing.Point(20, 48)
-  $lblStatus.Size = New-Object System.Drawing.Size(420, 22)
-  $form.Controls.Add($lblStatus)
-
-  $txtNotes = New-Object System.Windows.Forms.TextBox
-  $txtNotes.Multiline = $true
-  $txtNotes.ReadOnly = $true
-  $txtNotes.ScrollBars = 'Vertical'
-  $txtNotes.BackColor = [System.Drawing.Color]::FromArgb(247, 249, 252)
-  $txtNotes.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
-  $txtNotes.BorderStyle = 'FixedSingle'
-  $txtNotes.Location = New-Object System.Drawing.Point(20, 78)
-  $txtNotes.Size = New-Object System.Drawing.Size(416, 114)
-  $txtNotes.Text = "当前本地版本：v$($state.current)`r`n正在对比远程版本清单，请稍候…"
-  $form.Controls.Add($txtNotes)
-
-  $prog = New-Object System.Windows.Forms.ProgressBar
-  $prog.Location = New-Object System.Drawing.Point(20, 204)
-  $prog.Size = New-Object System.Drawing.Size(416, 20)
-  $prog.Style = 'Marquee'
-  $prog.MarqueeAnimationSpeed = 25
-  $form.Controls.Add($prog)
-
-  $btnUpdate = New-Object System.Windows.Forms.Button
-  $btnUpdate.Text = '立即更新'
-  $btnUpdate.Location = New-Object System.Drawing.Point(236, 236)
-  $btnUpdate.Size = New-Object System.Drawing.Size(96, 32)
-  $btnUpdate.BackColor = [System.Drawing.Color]::FromArgb(23, 88, 196)
-  $btnUpdate.ForeColor = [System.Drawing.Color]::White
-  $btnUpdate.FlatStyle = 'Flat'
-  $btnUpdate.Visible = $false
-  $form.Controls.Add($btnUpdate)
-
-  $btnCancel = New-Object System.Windows.Forms.Button
-  $btnCancel.Text = '取消'
-  $btnCancel.Location = New-Object System.Drawing.Point(340, 236)
-  $btnCancel.Size = New-Object System.Drawing.Size(96, 32)
-  $btnCancel.FlatStyle = 'Flat'
-  $form.Controls.Add($btnCancel)
-
-  $script:WantUpdate = $false
-  $script:Cancelled = $false
-  $btnUpdate.Add_Click({ $script:WantUpdate = $true })
-  $btnCancel.Add_Click({ $script:Cancelled = $true; $form.Close() })
-  $form.Add_FormClosing({ if (-not $script:WantUpdate) { $script:Cancelled = $true } })
-
-  $form.Show()
-  [System.Windows.Forms.Application]::DoEvents()
-
-  Write-Log "开始并发检查更新，当前本地版本: v$($state.current)"
-
-  # Fire all mirror checks concurrently so check finishes in ~1-2 seconds
+function Check-MirrorsParallel {
+  param($Config, [int]$TimeoutSec, [scriptblock]$OnTick)
   $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $jobs = @()
-  foreach ($mirror in $config.mirrors) {
+  foreach ($mirror in $Config.mirrors) {
     $baseUrl = $mirror.TrimEnd('/')
     $manifestUrl = "$baseUrl/manifest.json?t=$ts"
     try {
-      $req = New-HttpRequest -Url $manifestUrl -TimeoutSec $timeoutSec
+      $req = New-HttpRequest -Url $manifestUrl -TimeoutSec $TimeoutSec
       $task = $req.GetResponseAsync()
       $jobs += [PSCustomObject]@{ baseUrl = $baseUrl; req = $req; task = $task }
     } catch {
@@ -332,17 +210,18 @@ try {
     }
   }
 
-  $deadline = [Environment]::TickCount + ($timeoutSec * 1000) + 600
-  while ([Environment]::TickCount -lt $deadline -and -not $script:Cancelled -and $form.Visible) {
-    [System.Windows.Forms.Application]::DoEvents()
+  $deadline = [Environment]::TickCount + ($TimeoutSec * 1000) + 600
+  while ([Environment]::TickCount -lt $deadline) {
+    if ($OnTick) {
+      $keepGoing = & $OnTick
+      if ($keepGoing -eq $false) {
+        foreach ($j in $jobs) { try { $j.req.Abort() } catch {} }
+        return $null
+      }
+    }
     $pendingCount = @($jobs | Where-Object { -not $_.task.IsCompleted }).Count
     if ($pendingCount -eq 0) { break }
     Start-Sleep -Milliseconds 35
-  }
-
-  if ($script:Cancelled -or -not $form.Visible) {
-    foreach ($j in $jobs) { try { $j.req.Abort() } catch {} }
-    exit 0
   }
 
   $candidates = @()
@@ -372,16 +251,210 @@ try {
       Write-Log "镜像检查失败 ($($j.baseUrl)): $errMsg"
     }
   }
+  return $candidates
+}
 
+function Build-DownloadMirrors {
+  param($Candidates, $Config, [string]$BestVer, [string]$BestTag)
+  $mirrorsWithBest = @($Candidates | Where-Object { $_.version -eq $BestVer } | ForEach-Object { $_.baseUrl })
+  if (-not [string]::IsNullOrWhiteSpace($BestTag)) {
+    $otherTagMirrors = @($Config.mirrors | Where-Object { ($_ -match '(jsdelivr\.net|jsd\.onmicrosoft\.cn|raw\.githubusercontent\.com)') -and ($mirrorsWithBest -notcontains $_.TrimEnd('/')) })
+    return @($mirrorsWithBest + $otherTagMirrors)
+  }
+  return $mirrorsWithBest
+}
+
+function Sync-ConfigAndUpdater {
+  param($BestManifest, [string[]]$DownloadMirrors, [string]$BestTag, $ConfigRef, [int]$DownloadTimeoutSec, [bool]$SkipSelf)
+  $cfg = $ConfigRef.Value
+  if ($BestManifest.config_version -and $BestManifest.config_sha256) {
+    $localCfgVer = if ($cfg.configVersion) { [string]$cfg.configVersion } else { '0.0.0' }
+    if ((Compare-SemVer ([string]$BestManifest.config_version) $localCfgVer) -gt 0) {
+      $cfgFile = if ($BestManifest.config_file) { [string]$BestManifest.config_file } else { 'config.json' }
+      $cfgUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile $cfgFile `
+        -ExpectedSha $BestManifest.config_sha256 -DestPath $ConfigPath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
+      if ($cfgUsed) {
+        Write-Log "镜像配置已自动同步到 v$($BestManifest.config_version) ($cfgUsed)"
+        $ConfigRef.Value = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+      }
+    }
+  }
+
+  if (-not $SkipSelf -and $BestManifest.updater_version -and $BestManifest.updater_sha256) {
+    if ((Compare-SemVer ([string]$BestManifest.updater_version) $LocalUpdaterVersion) -gt 0) {
+      $updFile = if ($BestManifest.updater_file) { [string]$BestManifest.updater_file } else { 'updater.ps1' }
+      $tmpUpd = Join-Path $AppRoot 'updater.ps1.new'
+      $updUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile $updFile `
+        -ExpectedSha $BestManifest.updater_sha256 -DestPath $tmpUpd -TimeoutSec $DownloadTimeoutSec -OnProgress $null
+      if ($updUsed -and (Test-Path $tmpUpd)) {
+        Copy-Item -Force $SelfPath (Join-Path $AppRoot 'updater.ps1.bak')
+        Move-Item -Force $tmpUpd $SelfPath
+        Write-Log "更新器已自动升级到 v$($BestManifest.updater_version)"
+      }
+    }
+  }
+}
+
+function Create-UpdateDialog {
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -AssemblyName System.Drawing
+  [System.Windows.Forms.Application]::EnableVisualStyles()
+
+  $form = New-Object System.Windows.Forms.Form
+  $form.Text = '双表核对 · 检查更新'
+  $form.Size = New-Object System.Drawing.Size(470, 320)
+  $form.StartPosition = 'CenterScreen'
+  $form.FormBorderStyle = 'FixedDialog'
+  $form.MaximizeBox = $false
+  $form.MinimizeBox = $false
+  $form.TopMost = $true
+  $form.BackColor = [System.Drawing.Color]::White
+  $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+  $icoLocal = Join-Path $AppRoot 'app.ico'
+  if (Test-Path $icoLocal) {
+    try { $form.Icon = New-Object System.Drawing.Icon($icoLocal) } catch {}
+  }
+
+  $lblTitle = New-Object System.Windows.Forms.Label
+  $lblTitle.Text = '双表核对 · 版本更新'
+  $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
+  $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(20, 37, 59)
+  $lblTitle.Location = New-Object System.Drawing.Point(20, 16)
+  $lblTitle.Size = New-Object System.Drawing.Size(420, 26)
+  $form.Controls.Add($lblTitle)
+
+  $lblStatus = New-Object System.Windows.Forms.Label
+  $lblStatus.Text = '正在检查更新…'
+  $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+  $lblStatus.Location = New-Object System.Drawing.Point(20, 48)
+  $lblStatus.Size = New-Object System.Drawing.Size(420, 22)
+  $form.Controls.Add($lblStatus)
+
+  $txtNotes = New-Object System.Windows.Forms.TextBox
+  $txtNotes.Multiline = $true
+  $txtNotes.ReadOnly = $true
+  $txtNotes.ScrollBars = 'Vertical'
+  $txtNotes.BackColor = [System.Drawing.Color]::FromArgb(247, 249, 252)
+  $txtNotes.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+  $txtNotes.BorderStyle = 'FixedSingle'
+  $txtNotes.Location = New-Object System.Drawing.Point(20, 78)
+  $txtNotes.Size = New-Object System.Drawing.Size(416, 114)
+  $form.Controls.Add($txtNotes)
+
+  $prog = New-Object System.Windows.Forms.ProgressBar
+  $prog.Location = New-Object System.Drawing.Point(20, 204)
+  $prog.Size = New-Object System.Drawing.Size(416, 20)
   $prog.Style = 'Continuous'
-  if ($candidates.Count -eq 0) {
-    $prog.Value = 0
-    $lblStatus.Text = "暂时连不上更新服务器（本地 v$($state.current) 仍可正常使用）"
-    $txtNotes.Text = "请确认网络连接后重试，或直接关闭此窗口继续使用当前本地版本。"
-    $btnCancel.Text = '关闭'
-    while ($form.Visible -and -not $script:Cancelled) {
+  $form.Controls.Add($prog)
+
+  $btnUpdate = New-Object System.Windows.Forms.Button
+  $btnUpdate.Text = '立即更新'
+  $btnUpdate.Location = New-Object System.Drawing.Point(236, 236)
+  $btnUpdate.Size = New-Object System.Drawing.Size(96, 32)
+  $btnUpdate.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+  $btnUpdate.ForeColor = [System.Drawing.Color]::White
+  $btnUpdate.FlatStyle = 'Flat'
+  $btnUpdate.Visible = $false
+  $form.Controls.Add($btnUpdate)
+
+  $btnCancel = New-Object System.Windows.Forms.Button
+  $btnCancel.Text = '取消'
+  $btnCancel.Location = New-Object System.Drawing.Point(340, 236)
+  $btnCancel.Size = New-Object System.Drawing.Size(96, 32)
+  $btnCancel.FlatStyle = 'Flat'
+  $form.Controls.Add($btnCancel)
+
+  return @{
+    Form = $form
+    Title = $lblTitle
+    Status = $lblStatus
+    Notes = $txtNotes
+    Prog = $prog
+    BtnUpdate = $btnUpdate
+    BtnCancel = $btnCancel
+  }
+}
+
+Ensure-ProtocolRegistered
+
+$state = if (Test-Path $CurrentPath) {
+  Get-Content -Raw -Encoding UTF8 $CurrentPath | ConvertFrom-Json
+} else {
+  [PSCustomObject]@{ current = ''; previous = ''; updated_at = ''; source_mirror = '' }
+}
+
+$localHtml = if ($state.current) { Join-Path (Join-Path $VersionsDir $state.current) 'index.html' } else { '' }
+if (-not $localHtml -or -not (Test-Path $localHtml)) {
+  $fallback = Get-ChildItem -Path $VersionsDir -Filter 'index.html' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($fallback) {
+    $localHtml = $fallback.FullName
+  }
+}
+
+# Instant launch on normal startup: open local app right away, then quietly check for updates in background
+if (-not $CheckUpdate -and $localHtml -and (Test-Path $localHtml)) {
+  Launch-AppHtml -HtmlPath $localHtml
+}
+
+$mutexCreated = $false
+$mutex = New-Object System.Threading.Mutex($false, 'Local\XlsxPairCheck_Updater_Mutex', [ref]$mutexCreated)
+$hasLock = $false
+$ui = $null
+try {
+  $waitMs = if ($CheckUpdate) { 1500 } else { 0 }
+  try {
+    $hasLock = $mutex.WaitOne($waitMs)
+  } catch [System.Threading.AbandonedMutexException] {
+    $hasLock = $true
+  }
+  if (-not $hasLock) {
+    Write-Log "已有检查更新窗口正在运行，本次退出"
+    exit 0
+  }
+
+  $config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+  $timeoutSec = if ($config.timeoutSec) { [int]$config.timeoutSec } else { 4 }
+  $downloadTimeoutSec = if ($config.downloadTimeoutSec) { [int]$config.downloadTimeoutSec } else { 60 }
+
+  $script:WantUpdate = $false
+  $script:Cancelled = $false
+
+  if ($CheckUpdate -or -not $localHtml -or -not (Test-Path $localHtml)) {
+    # Interactive mode: show dialog immediately while checking mirrors
+    $ui = Create-UpdateDialog
+    $ui.Status.Text = "正在并发检测 $($config.mirrors.Count) 个国内更新源…"
+    $ui.Notes.Text = "当前本地版本：v$($state.current)`r`n正在对比远程版本清单，请稍候…"
+    $ui.Prog.Style = 'Marquee'
+    $ui.Prog.MarqueeAnimationSpeed = 25
+    $ui.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
+    $ui.BtnCancel.Add_Click({ $script:Cancelled = $true; $ui.Form.Close() })
+    $ui.Form.Add_FormClosing({ if (-not $script:WantUpdate) { $script:Cancelled = $true } })
+    $ui.Form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    Write-Log "手动检查更新，当前本地版本: v$($state.current)"
+    $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick {
       [System.Windows.Forms.Application]::DoEvents()
-      Start-Sleep -Milliseconds 40
+      return (-not $script:Cancelled -and $ui.Form.Visible)
+    }
+    if ($null -eq $candidates) { exit 0 }
+    $ui.Prog.Style = 'Continuous'
+  } else {
+    # Silent background mode after instant launch: zero UI unless a newer version is actually found
+    Write-Log "启动后台静默检查更新，当前本地版本: v$($state.current)"
+    $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick $null
+  }
+
+  if (-not $candidates -or $candidates.Count -eq 0) {
+    if ($ui) {
+      $ui.Prog.Value = 0
+      $ui.Status.Text = "暂时连不上更新服务器（本地 v$($state.current) 仍可正常使用）"
+      $ui.Notes.Text = '请确认网络连接后重试，或直接关闭此窗口继续使用当前本地版本。'
+      $ui.BtnCancel.Text = '关闭'
+      while ($ui.Form.Visible -and -not $script:Cancelled) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 40
+      }
     }
     exit 0
   }
@@ -393,70 +466,67 @@ try {
   $bestVer = $best.version
   $bestManifest = $best.manifest
   $bestTag = if ($bestManifest.tag) { [string]$bestManifest.tag } else { '' }
+  $downloadMirrors = Build-DownloadMirrors -Candidates $candidates -Config $config -BestVer $bestVer -BestTag $bestTag
+
+  # Always sync config.json & updater.ps1 even if app version hasn't changed
+  Sync-ConfigAndUpdater -BestManifest $bestManifest -DownloadMirrors $downloadMirrors -BestTag $bestTag `
+    -ConfigRef ([ref]$config) -DownloadTimeoutSec $downloadTimeoutSec -SkipSelf ([bool]$SkipSelfUpdate)
+
   $needUpdate = [string]::IsNullOrWhiteSpace($state.current) -or ((Compare-SemVer $bestVer $state.current) -gt 0) -or (-not $localHtml) -or (-not (Test-Path $localHtml))
 
   if (-not $needUpdate) {
-    $prog.Value = 100
-    $lblStatus.Text = "当前已是最新版本 v$($state.current)"
-    $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '当前版本为最新稳定版。' }
-    $txtNotes.Text = "当前版本：v$($state.current)`r`n最新说明：$noteStr"
-    $btnCancel.Text = '关闭'
     Write-Log "检查完成：当前已是最新版本 v$($state.current)"
-    while ($form.Visible -and -not $script:Cancelled) {
-      [System.Windows.Forms.Application]::DoEvents()
-      Start-Sleep -Milliseconds 40
+    if ($ui) {
+      $ui.Prog.Value = 100
+      $ui.Status.Text = "当前已是最新版本 v$($state.current)"
+      $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '当前版本为最新稳定版。' }
+      $ui.Notes.Text = "当前版本：v$($state.current)`r`n最新说明：$noteStr"
+      $ui.BtnCancel.Text = '关闭'
+      while ($ui.Form.Visible -and -not $script:Cancelled) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 40
+      }
     }
     exit 0
   }
 
-  $prog.Value = 0
+  # Newer version available: create dialog now if we were in silent background mode
+  if (-not $ui) {
+    Start-Sleep -Milliseconds 800
+    $ui = Create-UpdateDialog
+    $ui.BtnUpdate.Add_Click({ $script:WantUpdate = $true })
+    $ui.BtnCancel.Add_Click({ $script:Cancelled = $true; $ui.Form.Close() })
+    $ui.Form.Add_FormClosing({ if (-not $script:WantUpdate) { $script:Cancelled = $true } })
+    $ui.Form.Show()
+    $ui.Form.Activate()
+    [System.Windows.Forms.Application]::DoEvents()
+  }
+
+  $ui.Prog.Style = 'Continuous'
+  $ui.Prog.Value = 0
   $sizeMb = if ($bestManifest.size) { [Math]::Round(([double]$bestManifest.size) / 1MB, 1) } else { 9.5 }
   $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '性能优化与体验改进' }
-  $lblStatus.Text = "发现新版本 v$bestVer（当前 v$($state.current) · 约 ${sizeMb} MB）"
-  $txtNotes.Text = "【更新内容】`r`n$noteStr`r`n`r`n更新完成后会自动清理并卸载老版本；如暂时不想更新，可点「暂不更新」继续使用旧版。"
-  $btnUpdate.Visible = $true
-  $btnUpdate.Enabled = $true
-  $btnCancel.Text = '暂不更新'
+  $ui.Status.Text = "发现新版本 v$bestVer（当前 v$($state.current) · 约 ${sizeMb} MB）"
+  $ui.Notes.Text = "【更新内容】`r`n$noteStr`r`n`r`n更新完成后会自动清理并卸载老版本；如暂时不想更新，可点「暂不更新」继续使用旧版。"
+  $ui.BtnUpdate.Visible = $true
+  $ui.BtnUpdate.Enabled = $true
+  $ui.BtnCancel.Text = '暂不更新'
 
-  while ($form.Visible -and -not $script:WantUpdate -and -not $script:Cancelled) {
+  while ($ui.Form.Visible -and -not $script:WantUpdate -and -not $script:Cancelled) {
     [System.Windows.Forms.Application]::DoEvents()
     Start-Sleep -Milliseconds 40
   }
 
-  if ($script:Cancelled -or -not $script:WantUpdate -or -not $form.Visible) {
+  if ($script:Cancelled -or -not $script:WantUpdate -or -not $ui.Form.Visible) {
     Write-Log "用户选择暂不更新，保留本地 v$($state.current)"
     exit 0
   }
 
-  # Perform actual download + verification + old version cleanup
-  $btnUpdate.Enabled = $false
-  $btnCancel.Enabled = $false
-  $lblStatus.Text = "正在准备下载 v$bestVer…"
+  $ui.BtnUpdate.Enabled = $false
+  $ui.BtnCancel.Enabled = $false
+  $ui.Status.Text = "正在准备下载 v$bestVer…"
   [System.Windows.Forms.Application]::DoEvents()
 
-  $mirrorsWithBest = @($candidates | Where-Object { $_.version -eq $bestVer } | ForEach-Object { $_.baseUrl })
-  if (-not [string]::IsNullOrWhiteSpace($bestTag)) {
-    $otherTagMirrors = @($config.mirrors | Where-Object { ($_ -match '(jsdelivr\.net|jsd\.onmicrosoft\.cn|raw\.githubusercontent\.com)') -and ($mirrorsWithBest -notcontains $_.TrimEnd('/')) })
-    $downloadMirrors = @($mirrorsWithBest + $otherTagMirrors)
-  } else {
-    $downloadMirrors = $mirrorsWithBest
-  }
-
-  # Self-update config.json if newer
-  if ($bestManifest.config_version -and $bestManifest.config_sha256) {
-    $localCfgVer = if ($config.configVersion) { [string]$config.configVersion } else { '0.0.0' }
-    if ((Compare-SemVer ([string]$bestManifest.config_version) $localCfgVer) -gt 0) {
-      $cfgFile = if ($bestManifest.config_file) { [string]$bestManifest.config_file } else { 'config.json' }
-      $cfgUsed = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile $cfgFile `
-        -ExpectedSha $bestManifest.config_sha256 -DestPath $ConfigPath -TimeoutSec $downloadTimeoutSec -OnProgress $null
-      if ($cfgUsed) {
-        Write-Log "镜像配置已自更新到 v$($bestManifest.config_version)"
-        $config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
-      }
-    }
-  }
-
-  # Download new index.html with real progress bar
   $relFile = if ($bestManifest.file) { [string]$bestManifest.file } else { 'index.html' }
   $targetDir = Join-Path $VersionsDir $bestVer
   $targetHtml = Join-Path $targetDir 'index.html'
@@ -465,10 +535,10 @@ try {
     $mb = [Math]::Round($done / 1MB, 1)
     if ($total -gt 0) {
       $pct = [Math]::Min(100, [int](($done * 100) / $total))
-      $prog.Value = $pct
-      $lblStatus.Text = "正在下载新版本 v$bestVer... $pct%（${mb} / ${sizeMb} MB）"
+      $ui.Prog.Value = $pct
+      $ui.Status.Text = "正在下载新版本 v$bestVer... $pct%（${mb} / ${sizeMb} MB）"
     } else {
-      $lblStatus.Text = "正在下载新版本 v$bestVer... 已下载 ${mb} MB"
+      $ui.Status.Text = "正在下载新版本 v$bestVer... 已下载 ${mb} MB"
     }
     [System.Windows.Forms.Application]::DoEvents()
   }
@@ -477,11 +547,11 @@ try {
     -ExpectedSha $bestManifest.sha256 -DestPath $targetHtml -TimeoutSec $downloadTimeoutSec -OnProgress $progressCb
 
   if (-not $usedMirror) {
-    $prog.Value = 0
-    $lblStatus.Text = '下载失败，原版本不受影响，仍可继续使用'
-    $btnCancel.Enabled = $true
-    $btnCancel.Text = '关闭'
-    while ($form.Visible -and -not $script:Cancelled) {
+    $ui.Prog.Value = 0
+    $ui.Status.Text = '下载失败，原版本不受影响，仍可继续使用'
+    $ui.BtnCancel.Enabled = $true
+    $ui.BtnCancel.Text = '关闭'
+    while ($ui.Form.Visible -and -not $script:Cancelled) {
       [System.Windows.Forms.Application]::DoEvents()
       Start-Sleep -Milliseconds 40
     }
@@ -515,7 +585,6 @@ try {
     }
   }
 
-  # Save current state & uninstall all older cached versions
   $oldVer = $state.current
   $state = [PSCustomObject]@{
     current = $bestVer
@@ -525,7 +594,7 @@ try {
   }
   Save-JsonNoBom -Path $CurrentPath -Object $state
 
-  $lblStatus.Text = "正在清理老版本 v$oldVer…"
+  $ui.Status.Text = "正在清理老版本 v$oldVer…"
   [System.Windows.Forms.Application]::DoEvents()
   Get-ChildItem -Path $VersionsDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Name -ne $bestVer) {
@@ -534,32 +603,17 @@ try {
     }
   }
 
-  # Self-update updater.ps1 at the end so next run uses newest updater
-  if (-not $SkipSelfUpdate -and $bestManifest.updater_version -and $bestManifest.updater_sha256) {
-    if ((Compare-SemVer ([string]$bestManifest.updater_version) $LocalUpdaterVersion) -gt 0) {
-      $updFile = if ($bestManifest.updater_file) { [string]$bestManifest.updater_file } else { 'updater.ps1' }
-      $tmpUpd = Join-Path $AppRoot 'updater.ps1.new'
-      $updUsed = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile $updFile `
-        -ExpectedSha $bestManifest.updater_sha256 -DestPath $tmpUpd -TimeoutSec $downloadTimeoutSec -OnProgress $null
-      if ($updUsed -and (Test-Path $tmpUpd)) {
-        Copy-Item -Force $SelfPath (Join-Path $AppRoot 'updater.ps1.bak')
-        Move-Item -Force $tmpUpd $SelfPath
-        Write-Log "更新器已同步升级到 v$($bestManifest.updater_version)"
-      }
-    }
-  }
-
   Write-Log "更新完成：v$oldVer -> v$bestVer (来源: $usedMirror)"
-  $prog.Value = 100
-  $lblStatus.Text = "更新成功！已清理老版本，正在打开 v$bestVer…"
+  $ui.Prog.Value = 100
+  $ui.Status.Text = "更新成功！已清理老版本，正在打开 v$bestVer…"
   [System.Windows.Forms.Application]::DoEvents()
   Start-Sleep -Milliseconds 900
-  $form.Close()
+  $ui.Form.Close()
 
   Launch-AppHtml -HtmlPath $targetHtml
 } finally {
-  if ($form) {
-    try { $form.Close(); $form.Dispose() } catch {}
+  if ($ui -and $ui.Form) {
+    try { $ui.Form.Close(); $ui.Form.Dispose() } catch {}
   }
   if ($hasLock) {
     try { $mutex.ReleaseMutex() } catch {}
