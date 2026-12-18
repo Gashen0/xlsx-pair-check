@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.6.0'
+$BridgeVersion = '2.6.1'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -55,19 +55,45 @@ public class XpcWinAuto {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
 
   static IXpcUIA _uia;
   static IXpcWalker _walker;
+  static bool _dpiInit;
+
+  public static void EnsureDpi() {
+    if (_dpiInit) return;
+    _dpiInit = true;
+    try {
+      // Per-Monitor Aware v2 (-4) aligns UIA rects and SetCursorPos 1:1 with physical pixels
+      if (SetProcessDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) {
+        SetProcessDPIAware();
+      }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
+  }
 
   static void EnsureUia() {
+    EnsureDpi();
     if (_uia == null) {
       var t = Type.GetTypeFromCLSID(new Guid("FF48DBA4-60EF-4201-AA87-54103EEF594E"));
       _uia = (IXpcUIA)Activator.CreateInstance(t);
       _walker = (IXpcWalker)_uia.get_ControlViewWalker();
     }
+  }
+
+  public static long GetForegroundHandle() {
+    try { return GetForegroundWindow().ToInt64(); } catch { return 0L; }
   }
 
   public static double GetWindowDpiScale(long hwnd) {
@@ -79,10 +105,29 @@ public class XpcWinAuto {
   }
 
   public static void FocusWindow(long hwnd) {
+    if (hwnd <= 0) return;
     IntPtr h = (IntPtr)hwnd;
-    if (IsIconic(h)) ShowWindow(h, 9);
-    else ShowWindow(h, 5);
-    SetForegroundWindow(h);
+    IntPtr fg = GetForegroundWindow();
+    if (fg == h) {
+      if (IsIconic(h)) ShowWindow(h, 9);
+      return;
+    }
+    uint dummy;
+    uint curTid = GetCurrentThreadId();
+    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+    uint tgtTid = GetWindowThreadProcessId(h, out dummy);
+    bool attFg = false, attTgt = false;
+    try {
+      if (fgTid != 0 && fgTid != curTid) attFg = AttachThreadInput(curTid, fgTid, true);
+      if (tgtTid != 0 && tgtTid != curTid && tgtTid != fgTid) attTgt = AttachThreadInput(curTid, tgtTid, true);
+      if (IsIconic(h)) ShowWindow(h, 9);
+      else ShowWindow(h, 5);
+      BringWindowToTop(h);
+      SetForegroundWindow(h);
+    } finally {
+      if (attTgt) AttachThreadInput(curTid, tgtTid, false);
+      if (attFg) AttachThreadInput(curTid, fgTid, false);
+    }
   }
 
   public static void ClickAt(int x, int y) {
@@ -590,10 +635,13 @@ try {
       return @{ ok = $false; error = '请先选择一个已打开的金山文档窗口' }
     }
 
+    Write-BridgeLog "auto-connect start: hwnd=$hwnd tab=$tabName"
+    $prevFg = [XpcWinAuto]::GetForegroundHandle()
     $backupClip = Get-ClipboardTextSafe
     try {
+      [XpcWinAuto]::EnsureDpi()
       [XpcWinAuto]::FocusWindow($hwnd)
-      Start-Sleep -Milliseconds 300
+      Start-Sleep -Milliseconds 350
       $dpi = [XpcWinAuto]::GetWindowDpiScale($hwnd)
 
       if ($tabName) {
@@ -604,45 +652,56 @@ try {
         }
       }
 
-      # 1. 打开 效率 -> 高级开发 -> AirScript脚本编辑器
-      $effBtn = Wait-UiaNode -Hwnd $hwnd -Name '效率' -ControlType 50000 -TimeoutMs 2500
-      if (-not $effBtn) {
-        return @{ ok = $false; error = '没找到「效率」菜单，请确认当前打开的是金山文档表格（不是微信小程序或首页列表）' }
-      }
-      Click-UiaNode $effBtn
-      Start-Sleep -Milliseconds 400
+      # Check whether pair-check or 创建脚本 is already visible on the active tab
+      $preNodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
+      $existingPair = $preNodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
+      $createBtn = $preNodes | Where-Object { $_.Name -eq '创建脚本' -and $_.ControlType -eq 50000 -and $_.Width -gt 0 } | Select-Object -First 1
 
-      $advBtn = Wait-UiaNode -Hwnd $hwnd -Name '高级开发' -ControlType 50000 -TimeoutMs 2500
-      if (-not $advBtn) {
-        return @{ ok = $false; error = '点击「效率」后未找到「高级开发」按钮' }
-      }
-      Click-UiaNode $advBtn
-      Start-Sleep -Milliseconds 400
+      if (-not $existingPair -and -not $createBtn) {
+        # 1. 打开 效率 -> 高级开发 -> AirScript脚本编辑器
+        $effBtn = Wait-UiaNode -Hwnd $hwnd -Name '效率' -ControlType 50000 -TimeoutMs 2500
+        if (-not $effBtn) {
+          Write-BridgeLog "auto-connect fail: 效率 not found"
+          return @{ ok = $false; error = '没找到「效率」菜单，请确认当前打开的是金山文档表格（不是微信小程序或首页列表）' }
+        }
+        Click-UiaNode $effBtn
+        Start-Sleep -Milliseconds 400
 
-      $airBtn = Wait-UiaNode -Hwnd $hwnd -Name 'AirScript脚本编辑器' -TimeoutMs 2500
-      if (-not $airBtn) {
-        return @{ ok = $false; error = '未找到「AirScript脚本编辑器」入口' }
-      }
-      Click-UiaNode $airBtn
+        $advBtn = Wait-UiaNode -Hwnd $hwnd -Name '高级开发' -ControlType 50000 -TimeoutMs 2500
+        if (-not $advBtn) {
+          Write-BridgeLog "auto-connect fail: 高级开发 not found"
+          return @{ ok = $false; error = '点击「效率」后未找到「高级开发」按钮' }
+        }
+        Click-UiaNode $advBtn
+        Start-Sleep -Milliseconds 400
 
-      # 等待脚本编辑器加载
-      $sw = [System.Diagnostics.Stopwatch]::StartNew()
-      $createBtn = $null
-      $existingPair = $null
-      while ($sw.ElapsedMilliseconds -lt 6000) {
-        $nodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
-        $existingPair = $nodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
-        $createBtn = $nodes | Where-Object { $_.Name -eq '创建脚本' -and $_.ControlType -eq 50000 -and $_.Width -gt 0 } | Select-Object -First 1
-        if ($existingPair -or $createBtn) { break }
-        Start-Sleep -Milliseconds 220
+        $airBtn = Wait-UiaNode -Hwnd $hwnd -Name 'AirScript脚本编辑器' -TimeoutMs 2500
+        if (-not $airBtn) {
+          Write-BridgeLog "auto-connect fail: AirScript脚本编辑器 not found"
+          return @{ ok = $false; error = '未找到「AirScript脚本编辑器」入口' }
+        }
+        Click-UiaNode $airBtn
+
+        # 等待脚本编辑器加载
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt 6000) {
+          $nodes = [XpcWinAuto]::WalkWindow($hwnd, 500, 12)
+          $existingPair = $nodes | Where-Object { ($_.Name -eq 'pair-check' -or $_.Value -eq 'pair-check') -and $_.Width -gt 0 } | Select-Object -First 1
+          $createBtn = $nodes | Where-Object { $_.Name -eq '创建脚本' -and $_.ControlType -eq 50000 -and $_.Width -gt 0 } | Select-Object -First 1
+          if ($existingPair -or $createBtn) { break }
+          Start-Sleep -Milliseconds 220
+        }
       }
 
       if (-not $existingPair) {
         if (-not $createBtn) {
           return @{ ok = $false; error = 'AirScript 编辑器加载超时，请确认表格处于联网可编辑状态' }
         }
-        Click-UiaNode $createBtn
-        $sharedItem = Wait-UiaNode -Hwnd $hwnd -Name '文档共享脚本' -TimeoutMs 2500
+        $sharedItem = Find-UiaNode -Hwnd $hwnd -Name '文档共享脚本' -ControlType 50011
+        if (-not $sharedItem) {
+          Click-UiaNode $createBtn
+          $sharedItem = Wait-UiaNode -Hwnd $hwnd -Name '文档共享脚本' -ControlType 50011 -TimeoutMs 2500
+        }
         if (-not $sharedItem) {
           return @{ ok = $false; error = '未找到「文档共享脚本」选项（可能当前账号没有该文档的编辑权限）' }
         }
@@ -738,6 +797,16 @@ try {
         }
         $copyTok = Wait-UiaNode -Hwnd $hwnd -Name '复制脚本令牌' -TimeoutMs 3000
         if (-not $copyTok) {
+          $delTok = Find-UiaNode -Hwnd $hwnd -Name '删除令牌' -ControlType 50000
+          if ($delTok) {
+            return @{
+              ok = $false
+              needTokenOnly = $true
+              webhook = $webhook
+              docTitle = if ($tabName) { $tabName } else { '金山云端表' }
+              error = "已自动拿到「$tabName」的 Webhook，但当前金山账号以前创建过脚本令牌（金山规定旧令牌仅创建时可见一次）。请在下方「脚本令牌」填一次旧令牌并点「拉取云端表」（填一次后本机永久记住，以后换表都一键直连）；或在金山文档窗口点「删除令牌」新建后再点「一键自动接入」。"
+            }
+          }
           return @{ ok = $false; error = '已拿到 Webhook，但「复制脚本令牌」未出现（可能需要手动确认安全提示）' }
         }
         Set-ClipboardTextSafe ''
@@ -760,6 +829,7 @@ try {
         }
       }
 
+      Write-BridgeLog "auto-connect ok: tab=$tabName reusedToken=$reusedToken"
       return @{
         ok = $true
         webhook = $webhook
@@ -767,8 +837,14 @@ try {
         reusedToken = $reusedToken
         docTitle = if ($tabName) { $tabName } else { '金山云端表' }
       }
+    } catch {
+      Write-BridgeLog "auto-connect exception: $($_.Exception.Message)"
+      return @{ ok = $false; error = "自动接入异常：$($_.Exception.Message)" }
     } finally {
       Set-ClipboardTextSafe $backupClip
+      if ($prevFg -gt 0 -and $prevFg -ne $hwnd) {
+        try { [XpcWinAuto]::FocusWindow($prevFg) } catch {}
+      }
     }
   }
 
