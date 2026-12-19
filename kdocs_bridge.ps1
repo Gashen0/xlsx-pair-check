@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.8.0'
+$BridgeVersion = '2.10.0'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -1331,6 +1331,44 @@ try {
     return @{ ok = $true; items = @($items) }
   }
 
+  function Invoke-KdocsCliSheets {
+    param($Payload)
+    $tgt = Get-KdocsTargetHash $Payload
+    if ($null -eq $tgt) {
+      return @{ ok = $false; error = '缺少云端表格 url / linkId / fileId' }
+    }
+    $infoJson = $tgt | ConvertTo-Json -Compress
+    $infoRes = Invoke-KdocsCli -CliArgs @('sheet', 'get-sheets-info', $infoJson) -TimeoutMs 20000
+    $allSheets = if ($infoRes.data -and $infoRes.data.detail -and $infoRes.data.detail.sheetsInfo) {
+      @($infoRes.data.detail.sheetsInfo | Where-Object { ([string]$_.sheetName) -notmatch '^WpsReserved_' })
+    } else { @() }
+    if ($allSheets.Count -eq 0) {
+      return @{ ok = $false; error = '未在该云文档里找到任何可读取的工作表（确认链接是否为表格文件）' }
+    }
+    $sheets = New-Object System.Collections.ArrayList
+    $names = New-Object System.Collections.ArrayList
+    foreach ($s in $allSheets) {
+      $sn = [string]$s.sheetName
+      $isEmpty = [bool]$s.isEmpty -or [int]$s.rowTo -lt 0
+      $rc = if ($isEmpty) { 0 } else { [int]$s.rowTo + 1 }
+      $cc = if ($isEmpty) { 0 } else { [Math]::Max(1, [int]$s.colTo + 1) }
+      [void]$sheets.Add([PSCustomObject]@{
+        sheetId = [int]$s.sheetId
+        sheetName = $sn
+        rowCount = $rc
+        colCount = $cc
+        isEmpty = $isEmpty
+        isVisible = [bool]$s.isVisible
+      })
+      [void]$names.Add($sn)
+    }
+    return @{
+      ok = $true
+      sheets = [object[]]$sheets.ToArray()
+      sheetNames = [string[]]$names.ToArray()
+    }
+  }
+
   function Invoke-KdocsCliRead {
     param($Payload)
     $tgt = Get-KdocsTargetHash $Payload
@@ -1357,7 +1395,7 @@ try {
     if ($null -eq $target) { $target = $allSheets[0] }
 
     $wsId = [int]$target.sheetId
-    $sheetNames = @($allSheets | ForEach-Object { [string]$_.sheetName })
+    $sheetNames = [string[]]@($allSheets | ForEach-Object { [string]$_.sheetName })
     if ([bool]$target.isEmpty -or [int]$target.rowTo -lt 0) {
       return @{
         ok = $true
@@ -1583,6 +1621,10 @@ try {
           }
           if ($path -eq '/kdocs-cli/login') {
             Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Start-KdocsCliLogin)
+            continue
+          }
+          if ($path -eq '/kdocs-cli/sheets') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsCliSheets -Payload $payload)
             continue
           }
           if ($path -eq '/kdocs-cli/read') {
