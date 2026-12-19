@@ -1,15 +1,18 @@
 {
   "appName": "双表核对",
   "installDirName": "XlsxPairCheck",
-  "configVersion": "2.1.1",
-  "timeoutSec": 6,
-  "downloadTimeoutSec": 60,
+  "configVersion": "2.2.0",
+  "timeoutSec": 12,
+  "downloadTimeoutSec": 75,
   "keepVersions": 3,
   "mirrors": [
+    "https://hk.gh-proxy.org/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main",
     "https://gh-proxy.com/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main",
-    "https://jsd.onmicrosoft.cn/gh/Gashen0/xlsx-pair-check@main",
-    "https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main",
+    "https://gh-proxy.org/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main",
+    "https://cdn.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main",
+    "https://jsdelivr.b-cdn.net/gh/Gashen0/xlsx-pair-check@main",
     "https://fastly.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main",
+    "https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main",
     "https://gcore.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main",
     "https://gashen0.github.io/xlsx-pair-check"
   ]

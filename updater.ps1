@@ -102,15 +102,18 @@ function Load-UpdaterConfig {
   $fallback = [PSCustomObject]@{
     appName = '双表核对'
     installDirName = 'XlsxPairCheck'
-    configVersion = '0.0.0'
-    timeoutSec = 6
-    downloadTimeoutSec = 60
+    configVersion = '2.2.0'
+    timeoutSec = 12
+    downloadTimeoutSec = 75
     keepVersions = 3
     mirrors = @(
+      'https://hk.gh-proxy.org/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
       'https://gh-proxy.com/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
-      'https://jsd.onmicrosoft.cn/gh/Gashen0/xlsx-pair-check@main',
-      'https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://gh-proxy.org/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
+      'https://cdn.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://jsdelivr.b-cdn.net/gh/Gashen0/xlsx-pair-check@main',
       'https://fastly.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
+      'https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
       'https://gcore.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
       'https://gashen0.github.io/xlsx-pair-check'
     )
@@ -224,29 +227,33 @@ function Launch-AppHtml {
 }
 
 function New-HttpRequest {
-  param([string]$Url, [int]$TimeoutSec)
+  param([string]$Url, [int]$TimeoutSec, [switch]$NoProxy)
   $req = [System.Net.HttpWebRequest]::Create($Url)
   $req.Method = 'GET'
   $req.Timeout = $TimeoutSec * 1000
   $req.ReadWriteTimeout = $TimeoutSec * 1000
   $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
-  $req.UserAgent = "XlsxPairCheck-Updater/$LocalUpdaterVersion"
+  $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
   $req.Headers.Add('Cache-Control', 'no-cache')
   $req.Headers.Add('Pragma', 'no-cache')
-  try {
-    $proxy = [System.Net.WebRequest]::GetSystemWebProxy()
-    if ($proxy) {
-      $proxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
-      $req.Proxy = $proxy
-    }
-  } catch {}
+  if ($NoProxy) {
+    $req.Proxy = $null
+  } else {
+    try {
+      $proxy = [System.Net.WebRequest]::GetSystemWebProxy()
+      if ($proxy) {
+        $proxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
+        $req.Proxy = $proxy
+      }
+    } catch {}
+  }
   return $req
 }
 
 function Resolve-AssetUrl {
   param([string]$BaseUrl, [string]$Tag, [string]$RelFile, [long]$Ts)
   $cleanBase = $BaseUrl.TrimEnd('/')
-  if ($cleanBase -match '(jsdelivr\.net|jsd\.onmicrosoft\.cn)' -and -not [string]::IsNullOrWhiteSpace($Tag)) {
+  if ($cleanBase -match '(jsdelivr\.net|jsdelivr\.b-cdn\.net|jsd\.onmicrosoft\.cn)' -and -not [string]::IsNullOrWhiteSpace($Tag)) {
     $taggedBase = $cleanBase -replace '@[^/]+$', "@$Tag"
     return "$taggedBase/$RelFile"
   }
@@ -329,8 +336,8 @@ function Pause-UiNonBlocking {
 }
 
 function Invoke-FastDownload {
-  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [long]$ExpectedSize = 0, [scriptblock]$OnProgress = $null)
-  $req = New-HttpRequest -Url $Url -TimeoutSec $TimeoutSec
+  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [long]$ExpectedSize = 0, [scriptblock]$OnProgress = $null, [switch]$NoProxy)
+  $req = New-HttpRequest -Url $Url -TimeoutSec $TimeoutSec -NoProxy:$NoProxy
   $resp = $null
   $inStream = $null
   $outStream = $null
@@ -399,21 +406,23 @@ function Download-VerifiedAsset {
     if ($OnStatus) { & $OnStatus $idx $totalMirrors $m }
     $url = Resolve-AssetUrl -BaseUrl $m -Tag $Tag -RelFile $RelFile -Ts $ts
     $tmpFile = Join-Path $env:TEMP ("xlsx_pair_check_" + [Guid]::NewGuid().ToString('N') + ".tmp")
-    Write-Log "尝试下载 ${RelFile}: $url"
-    try {
-      Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -ExpectedSize $ExpectedSize -OnProgress $OnProgress
-      $actual = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
-      if ($actual -ne $expected) {
-        throw "SHA-256 校验失败 (expected=$expected, actual=$actual)"
+    foreach ($useNoProxy in @($false, $true)) {
+      $modeLabel = if ($useNoProxy) { '直连' } else { '默认' }
+      Write-Log "尝试下载 ${RelFile} ($modeLabel): $url"
+      try {
+        Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -ExpectedSize $ExpectedSize -OnProgress $OnProgress -NoProxy:$useNoProxy
+        $actual = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+          throw "SHA-256 校验失败 (expected=$expected, actual=$actual)"
+        }
+        $parent = Split-Path -Parent $DestPath
+        if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        Move-Item -Force -Path $tmpFile -Destination $DestPath
+        return $m
+      } catch {
+        Write-Log "下载/校验失败 ($modeLabel, $url): $($_.Exception.Message)"
+        if (Test-Path $tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpFile }
       }
-      $parent = Split-Path -Parent $DestPath
-      if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-      Move-Item -Force -Path $tmpFile -Destination $DestPath
-      return $m
-    } catch {
-      Write-Log "下载/校验失败 ($url): $($_.Exception.Message)"
-    } finally {
-      if (Test-Path $tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpFile }
     }
   }
   return $null
@@ -429,14 +438,14 @@ function Pump-Ui {
 }
 
 function Check-MirrorsParallel {
-  param($Config, [int]$TimeoutSec, [scriptblock]$OnTick)
+  param($Config, [int]$TimeoutSec, [scriptblock]$OnTick, [switch]$NoProxy)
   $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $jobs = @()
   foreach ($mirror in $Config.mirrors) {
     $baseUrl = $mirror.TrimEnd('/')
     $manifestUrl = "$baseUrl/manifest.json?t=$ts"
     try {
-      $req = New-HttpRequest -Url $manifestUrl -TimeoutSec $TimeoutSec
+      $req = New-HttpRequest -Url $manifestUrl -TimeoutSec $TimeoutSec -NoProxy:$NoProxy
       $task = $req.GetResponseAsync()
       $jobs += [PSCustomObject]@{ baseUrl = $baseUrl; req = $req; task = $task }
     } catch {
@@ -532,7 +541,7 @@ function Build-DownloadMirrors {
   param($Candidates, $Config, [string]$BestVer, [string]$BestTag)
   $mirrorsWithBest = @($Candidates | Where-Object { $_.version -eq $BestVer } | ForEach-Object { $_.baseUrl })
   if (-not [string]::IsNullOrWhiteSpace($BestTag)) {
-    $otherTagMirrors = @($Config.mirrors | Where-Object { ($_ -match '(jsdelivr\.net|jsd\.onmicrosoft\.cn|raw\.githubusercontent\.com)') -and ($mirrorsWithBest -notcontains $_.TrimEnd('/')) })
+    $otherTagMirrors = @($Config.mirrors | Where-Object { ($_ -match '(jsdelivr\.net|jsdelivr\.b-cdn\.net|jsd\.onmicrosoft\.cn|raw\.githubusercontent\.com)') -and ($mirrorsWithBest -notcontains $_.TrimEnd('/')) })
     return @($mirrorsWithBest + $otherTagMirrors)
   }
   return $mirrorsWithBest
@@ -935,10 +944,23 @@ try {
       return (-not $script:Cancelled -and $ui.Window.IsVisible)
     }
     if ($null -eq $candidates) { exit 0 }
+    if (-not $candidates -or $candidates.Count -eq 0) {
+      Write-Log '系统代理通道未连通，自动切换直连模式重试…'
+      $ui.Status.Text = '系统代理未连通，正在切换直连模式重试…'
+      Pump-Ui
+      $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -NoProxy -OnTick {
+        return (-not $script:Cancelled -and $ui.Window.IsVisible)
+      }
+      if ($null -eq $candidates) { exit 0 }
+    }
     $ui.Prog.IsIndeterminate = $false
   } else {
     Write-Log "启动后台静默检查更新，当前本地版本: v$($state.current)"
     $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick $null
+    if (-not $candidates -or $candidates.Count -eq 0) {
+      Write-Log '系统代理通道未连通，后台自动切换直连模式重试…'
+      $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -NoProxy -OnTick $null
+    }
   }
 
   if (-not $candidates -or $candidates.Count -eq 0) {
