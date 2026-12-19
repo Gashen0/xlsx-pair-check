@@ -147,18 +147,46 @@ function Ensure-KdocsBridge {
   $bridgePath = Join-Path $AppRoot 'kdocs_bridge.ps1'
   if (-not (Test-Path $bridgePath)) { return }
   $healthUrl = 'http://127.0.0.1:18421/health'
-  $isAlive = {
+  $diskVer = ''
+  try {
+    $head = Get-Content -Path $bridgePath -TotalCount 10 -Encoding UTF8 -ErrorAction SilentlyContinue | Out-String
+    if ($head -match '\$BridgeVersion\s*=\s*''([^'']+)''') { $diskVer = $Matches[1] }
+  } catch {}
+  $getRunningVer = {
     try {
       $r = [System.Net.HttpWebRequest]::Create($healthUrl)
       $r.Method = 'GET'
       $r.Timeout = 450
       $resp = $r.GetResponse()
       $code = [int]$resp.StatusCode
+      $body = ''
+      if ($code -eq 200) {
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $body = $sr.ReadToEnd()
+        $sr.Close()
+      }
       $resp.Close()
-      return ($code -eq 200)
-    } catch { return $false }
+      if ($code -eq 200) {
+        try {
+          $obj = $body | ConvertFrom-Json
+          if ($obj -and $obj.version) { return [string]$obj.version }
+        } catch {}
+        return 'unknown'
+      }
+      return $null
+    } catch { return $null }
   }
-  if (& $isAlive) { return }
+  $runVer = & $getRunningVer
+  if ($null -ne $runVer) {
+    if (-not $diskVer -or $runVer -eq $diskVer) { return }
+    Write-Log "检测到旧版桥接服务 (运行中: $runVer, 磁盘: $diskVer)，正在自动重启更新"
+    try {
+      Get-CimInstance Win32_Process -Filter 'Name="powershell.exe"' -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'kdocs_bridge\.ps1' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+      Start-Sleep -Milliseconds 300
+    } catch {}
+  }
   try {
     $vbsPath = Join-Path $AppRoot 'launch.vbs'
     $wscriptExe = "$env:WINDIR\System32\wscript.exe"
@@ -170,8 +198,8 @@ function Ensure-KdocsBridge {
     }
     for ($i = 0; $i -lt 12; $i++) {
       Start-Sleep -Milliseconds 150
-      if (& $isAlive) {
-        Write-Log '金山云端本地桥接服务已启动 (127.0.0.1:18421)'
+      if ($null -ne (& $getRunningVer)) {
+        Write-Log "金山云端本地桥接服务已启动 (127.0.0.1:18421, v$diskVer)"
         return
       }
     }
