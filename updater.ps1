@@ -336,17 +336,21 @@ function Pause-UiNonBlocking {
 }
 
 function Invoke-FastDownload {
-  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [long]$ExpectedSize = 0, [scriptblock]$OnProgress = $null, [switch]$NoProxy)
-  $req = New-HttpRequest -Url $Url -TimeoutSec $TimeoutSec -NoProxy:$NoProxy
+  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [long]$ExpectedSize = 0, [scriptblock]$OnProgress = $null, [switch]$NoProxy, [scriptblock]$ShouldAbort = $null)
+  $connectMs = [Math]::Min(8000, [Math]::Max(4000, $TimeoutSec * 1000))
+  $readMs = [Math]::Min(15000, [Math]::Max(8000, $TimeoutSec * 1000))
+  $req = New-HttpRequest -Url $Url -TimeoutSec ([Math]::Max(8, [int]($connectMs / 1000))) -NoProxy:$NoProxy
+  $req.ReadWriteTimeout = $readMs
   $resp = $null
   $inStream = $null
   $outStream = $null
   try {
     $respTask = $req.GetResponseAsync()
-    $okConn = Wait-UiTask -Task $respTask -TimeoutMs ($TimeoutSec * 1000) -ShouldAbort $null
+    $okConn = Wait-UiTask -Task $respTask -TimeoutMs $connectMs -ShouldAbort $ShouldAbort
     if (-not $okConn) {
       try { $req.Abort() } catch {}
-      throw "连接更新源超时 (${TimeoutSec}s)"
+      if ($ShouldAbort -and (& $ShouldAbort)) { throw 'USER_CANCELLED' }
+      throw "连接更新源超时 ($([int]($connectMs / 1000))s)"
     }
     if ($respTask.IsFaulted) {
       throw $respTask.Exception.GetBaseException()
@@ -363,11 +367,16 @@ function Invoke-FastDownload {
     $lastDone = [long]0
     $speedBps = [double]0
     while ($true) {
+      if ($ShouldAbort -and (& $ShouldAbort)) {
+        try { $req.Abort() } catch {}
+        throw 'USER_CANCELLED'
+      }
       $readTask = $inStream.ReadAsync($buf, 0, $buf.Length)
-      $okRead = Wait-UiTask -Task $readTask -TimeoutMs ($TimeoutSec * 1000) -ShouldAbort $null
+      $okRead = Wait-UiTask -Task $readTask -TimeoutMs $readMs -ShouldAbort $ShouldAbort
       if (-not $okRead) {
         try { $req.Abort() } catch {}
-        throw "下载数据流超时 (${TimeoutSec}s)"
+        if ($ShouldAbort -and (& $ShouldAbort)) { throw 'USER_CANCELLED' }
+        throw "下载数据流超时 ($([int]($readMs / 1000))s)"
       }
       if ($readTask.IsFaulted) {
         throw $readTask.Exception.GetBaseException()
@@ -396,21 +405,23 @@ function Invoke-FastDownload {
 }
 
 function Download-VerifiedAsset {
-  param([string[]]$Mirrors, [string]$Tag, [string]$RelFile, [string]$ExpectedSha, [string]$DestPath, [int]$TimeoutSec, [scriptblock]$OnProgress, [long]$ExpectedSize = 0, [scriptblock]$OnStatus = $null)
+  param([string[]]$Mirrors, [string]$Tag, [string]$RelFile, [string]$ExpectedSha, [string]$DestPath, [int]$TimeoutSec, [scriptblock]$OnProgress, [long]$ExpectedSize = 0, [scriptblock]$OnStatus = $null, [bool]$PreferNoProxy = $false, [scriptblock]$ShouldAbort = $null)
   $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $expected = ([string]$ExpectedSha).ToLowerInvariant()
-  $idx = 0
   $totalMirrors = $Mirrors.Count
-  foreach ($m in $Mirrors) {
-    $idx++
-    if ($OnStatus) { & $OnStatus $idx $totalMirrors $m }
-    $url = Resolve-AssetUrl -BaseUrl $m -Tag $Tag -RelFile $RelFile -Ts $ts
-    $tmpFile = Join-Path $env:TEMP ("xlsx_pair_check_" + [Guid]::NewGuid().ToString('N') + ".tmp")
-    foreach ($useNoProxy in @($false, $true)) {
-      $modeLabel = if ($useNoProxy) { '直连' } else { '默认' }
+  $passes = if ($PreferNoProxy) { @($true, $false) } else { @($false, $true) }
+  foreach ($useNoProxy in $passes) {
+    $idx = 0
+    $modeLabel = if ($useNoProxy) { '直连' } else { '默认' }
+    foreach ($m in $Mirrors) {
+      if ($ShouldAbort -and (& $ShouldAbort)) { return $null }
+      $idx++
+      if ($OnStatus) { & $OnStatus $idx $totalMirrors $m }
+      $url = Resolve-AssetUrl -BaseUrl $m -Tag $Tag -RelFile $RelFile -Ts $ts
+      $tmpFile = Join-Path $env:TEMP ("xlsx_pair_check_" + [Guid]::NewGuid().ToString('N') + ".tmp")
       Write-Log "尝试下载 ${RelFile} ($modeLabel): $url"
       try {
-        Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -ExpectedSize $ExpectedSize -OnProgress $OnProgress -NoProxy:$useNoProxy
+        Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -ExpectedSize $ExpectedSize -OnProgress $OnProgress -NoProxy:$useNoProxy -ShouldAbort $ShouldAbort
         $actual = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -ne $expected) {
           throw "SHA-256 校验失败 (expected=$expected, actual=$actual)"
@@ -420,6 +431,10 @@ function Download-VerifiedAsset {
         Move-Item -Force -Path $tmpFile -Destination $DestPath
         return $m
       } catch {
+        if ($_.Exception.Message -eq 'USER_CANCELLED') {
+          if (Test-Path $tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpFile }
+          return $null
+        }
         Write-Log "下载/校验失败 ($modeLabel, $url): $($_.Exception.Message)"
         if (Test-Path $tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpFile }
       }
@@ -447,7 +462,7 @@ function Check-MirrorsParallel {
     try {
       $req = New-HttpRequest -Url $manifestUrl -TimeoutSec $TimeoutSec -NoProxy:$NoProxy
       $task = $req.GetResponseAsync()
-      $jobs += [PSCustomObject]@{ baseUrl = $baseUrl; req = $req; task = $task }
+      $jobs += [PSCustomObject]@{ baseUrl = $baseUrl; req = $req; task = $task; doneMs = -1 }
     } catch {
       Write-Log "并发请求创建失败 ($baseUrl): $($_.Exception.Message)"
     }
@@ -481,8 +496,12 @@ function Check-MirrorsParallel {
           return
         }
       }
+      $nowMs = [long]$st.Sw.ElapsedMilliseconds
+      foreach ($j in $st.Jobs) {
+        if ($j.doneMs -lt 0 -and $j.task.IsCompleted) { $j.doneMs = $nowMs }
+      }
       $pendingCount = @($st.Jobs | Where-Object { -not $_.task.IsCompleted }).Count
-      if ($pendingCount -eq 0 -or $st.Sw.ElapsedMilliseconds -ge $st.LimitMs) {
+      if ($pendingCount -eq 0 -or $nowMs -ge $st.LimitMs) {
         $sender.Stop()
         $st.Frame.Continue = $false
       }
@@ -493,6 +512,10 @@ function Check-MirrorsParallel {
     $aborted = [bool]$timer.Tag.Aborted
   } else {
     while ($sw.ElapsedMilliseconds -lt $limitMs) {
+      $nowMs = [long]$sw.ElapsedMilliseconds
+      foreach ($j in $jobs) {
+        if ($j.doneMs -lt 0 -and $j.task.IsCompleted) { $j.doneMs = $nowMs }
+      }
       if ($OnTick) {
         $keepGoing = & $OnTick
         if ($keepGoing -eq $false) { $aborted = $true; break }
@@ -518,8 +541,9 @@ function Check-MirrorsParallel {
         $m = ($reader.ReadToEnd() | ConvertFrom-Json)
         if ($m.version -and $m.sha256) {
           $ver = [string]$m.version
-          Write-Log "镜像返回 v${ver}: $($j.baseUrl)"
-          $candidates += [PSCustomObject]@{ baseUrl = $j.baseUrl; version = $ver; manifest = $m }
+          $ms = if ($j.doneMs -ge 0) { [long]$j.doneMs } else { [long]$sw.ElapsedMilliseconds }
+          Write-Log "镜像返回 v${ver} (${ms}ms): $($j.baseUrl)"
+          $candidates += [PSCustomObject]@{ baseUrl = $j.baseUrl; version = $ver; manifest = $m; elapsedMs = $ms }
         }
       } catch {
         Write-Log "解析镜像清单失败 ($($j.baseUrl)): $($_.Exception.Message)"
@@ -534,7 +558,7 @@ function Check-MirrorsParallel {
       Write-Log "镜像检查失败 ($($j.baseUrl)): $errMsg"
     }
   }
-  return $candidates
+  return @($candidates | Sort-Object elapsedMs)
 }
 
 function Build-DownloadMirrors {
@@ -903,6 +927,7 @@ try {
   $script:WantUpdate = $false
   $script:Cancelled = $false
   $script:IsDownloading = $false
+  $script:UseNoProxy = $false
   $script:DecisionFrame = $null
 
   $wireDialogEvents = {
@@ -912,15 +937,31 @@ try {
       if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
     })
     $closeHandler = {
-      if ($script:IsDownloading) { return }
       $script:Cancelled = $true
+      if ($script:IsDownloading) {
+        try {
+          $dlg.Status.Text = '正在取消下载…'
+          $dlg.BtnCancel.IsEnabled = $false
+          $dlg.BtnClose.IsEnabled = $false
+        } catch {}
+        return
+      }
       if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
       $dlg.Window.Close()
     }
     $dlg.BtnCancel.Add_Click($closeHandler)
     $dlg.BtnClose.Add_Click($closeHandler)
     $dlg.Window.Add_Closing({
-      if ($script:IsDownloading) { $_.Cancel = $true; return }
+      if ($script:IsDownloading) {
+        $script:Cancelled = $true
+        $_.Cancel = $true
+        try {
+          $dlg.Status.Text = '正在取消下载…'
+          $dlg.BtnCancel.IsEnabled = $false
+          $dlg.BtnClose.IsEnabled = $false
+        } catch {}
+        return
+      }
       if (-not $script:WantUpdate) { $script:Cancelled = $true }
       if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
     })
@@ -952,6 +993,7 @@ try {
         return (-not $script:Cancelled -and $ui.Window.IsVisible)
       }
       if ($null -eq $candidates) { exit 0 }
+      if ($candidates.Count -gt 0) { $script:UseNoProxy = $true }
     }
     $ui.Prog.IsIndeterminate = $false
   } else {
@@ -960,6 +1002,7 @@ try {
     if (-not $candidates -or $candidates.Count -eq 0) {
       Write-Log '系统代理通道未连通，后台自动切换直连模式重试…'
       $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -NoProxy -OnTick $null
+      if ($candidates -and $candidates.Count -gt 0) { $script:UseNoProxy = $true }
     }
   }
 
@@ -1042,9 +1085,11 @@ try {
   }
 
   $script:IsDownloading = $true
+  $script:Cancelled = $false
   $ui.BtnUpdate.IsEnabled = $false
-  $ui.BtnCancel.IsEnabled = $false
-  $ui.BtnClose.IsEnabled = $false
+  $ui.BtnCancel.IsEnabled = $true
+  $ui.BtnCancel.Content = '取消下载'
+  $ui.BtnClose.IsEnabled = $true
   $ui.Prog.IsIndeterminate = $true
   $ui.Status.Text = "正在连接国内加速源准备下载 v$bestVer…"
   $ui.Pct.Text = '连接中…'
@@ -1056,8 +1101,10 @@ try {
   $statusCb = {
     param($idx, $totalMirrors, $mirrorUrl)
     try {
+      $mirrorHost = try { ([Uri]$mirrorUrl).Host } catch { '' }
+      $hostSuffix = if ($mirrorHost) { " · $mirrorHost" } else { '' }
       $ui.Prog.IsIndeterminate = $true
-      $ui.Status.Text = "正在连接加速源 ($idx/$totalMirrors)…"
+      $ui.Status.Text = "正在连接加速源 ($idx/$totalMirrors$hostSuffix)…"
       $ui.Pct.Text = '连接中…'
     } catch {}
   }
@@ -1086,8 +1133,15 @@ try {
 
   $usedMirror = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile $relFile `
     -ExpectedSha $bestManifest.sha256 -DestPath $targetHtml -TimeoutSec $downloadTimeoutSec -OnProgress $progressCb `
-    -ExpectedSize $expectedHtmlSize -OnStatus $statusCb
+    -ExpectedSize $expectedHtmlSize -OnStatus $statusCb -PreferNoProxy:$script:UseNoProxy `
+    -ShouldAbort { return [bool]$script:Cancelled }
   $script:IsDownloading = $false
+
+  if ($script:Cancelled) {
+    Write-Log "用户取消了下载 v$bestVer，保留本地 v$($state.current)"
+    try { $ui.Window.Close() } catch {}
+    exit 0
+  }
 
   if (-not $usedMirror) {
     $ui.Prog.IsIndeterminate = $false
