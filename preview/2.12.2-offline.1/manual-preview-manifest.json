@@ -1,0 +1,9 @@
+{
+  "version": "2.12.2",
+  "tag": "v2.12.2-offline.1",
+  "kind": "manual-offline-zip",
+  "size": 43207657,
+  "sha256": "4063743decf7cfa447170e234da96083b43af778d333eb7f315f7fdb1569b51a",
+  "html_sha256": "b56dc83ee8be11de7e7c03b3ad8c407370dd6d3675bce400fa3b2d01841a2df3",
+  "stable_updater_unchanged": true
+}
