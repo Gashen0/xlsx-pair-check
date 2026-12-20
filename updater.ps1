@@ -1,1218 +1,322 @@
-﻿param([switch]$CheckUpdate, [switch]$SkipSelfUpdate)
-
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.6.0'
-
-try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
-} catch {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+﻿[CmdletBinding()]
+param([switch]$CheckUpdate,[switch]$SkipSelfUpdate,[switch]$Rollback,[switch]$Status)
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$UpdaterVersion='2.10.5'
+$Channel='stable-wasm'
+$StableManifest='stable/manifest-v2.json'
+$Source=@('https://gashen0.github.io/xlsx-pair-check','https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main')
+$Baseline='484a886b71e71cfe0a1d0a370b411085c0b2d7ff2b2f737c78ff24a443e5a980'
+$MaxHtml=95000000
+$LegacyHashes=@{
+  '2.11.0'='484a886b71e71cfe0a1d0a370b411085c0b2d7ff2b2f737c78ff24a443e5a980'
+  '2.10.5'='8daa37957248a89b52bcac2bcbbf7106ee57bdde113307379e83d9bdb8da10cd'
+  '2.10.4'='eda581f2db474bb2eeba06b93fded60530741469b40a16a115736a7322ebf0af'
+  '2.10.3'='c402134ca15be95e423f5408c2dc8fc1c6d458d22c15e341e46d5776e94b095e'
+  '2.10.2'='f27f8bd735a1438b604a368ea2755c9527438a5ba3354f958313f08b94af9645'
+  '2.10.1'='fecf1b26d9878dc0ebe5cda18a3d6f6a28741fa1b8b8f7bd621cddcc5bc7d99a'
+  '2.10.0'='0c66c8362e32bf2375269723e6d00f0f626e38ccc0b21607d190de149d422d18'
+  '2.9.1'='1a279759dbc2a7a6f0e8668595bff736a2ffc6e6f15499de854dd095d4dea236'
+  '2.9.0'='24f6841b26d1146f7f6681c70a07e3c83f3aefee24d3b72ef0701a647865d176'
+  '2.8.0'='74934c83fc4d2a882e7e3d1765aedacd5e4ba6315381d244709e7c018b4cae86'
+  '2.7.0'='abc1064f12d07389c3a3344ce5783151e9e30fd218be4894929361d04c2fbc7f'
+  '2.6.1'='08b2e3cacae70d58740915b42dfeb56638ce842323a35f5c45cb80525bc8c34a'
+  '2.6.0'='47dcc8ca6e6f99e2f33006ac7cdee8d9d9912cd475443ab21dd7f564ea82d8bc'
+  '2.5.2'='89725176a578fbb8f091291d87494b7a0bbe5e0419b63f7e71ecdce151d71be1'
+  '2.5.1'='c653698fedc640d5aed8664d13311955bf0521384a63e4dbf9cc91c0821801a2'
+  '2.5.0'='eefdab42af91060c05b18a7578b5202bc0c09d8690a530e3a0efc45f7a6175ca'
+  '2.4.1'='ff9835994d6a9d1f0ba296853e6d39b29418ce7e7fb4c8204fe6a39a14cf6d05'
+  '2.4.0'='bd751afb7e7d927423988bbbf53bd5d244adce88a9c0b23582040be07aba6451'
+  '2.3.2'='448903b610836a157d42037475f5003c5dd403f99749921d6a4287966485b8db'
+  '2.3.1'='efaa502cc2bc5b51d25bb9fd2c0c900cc51492a075d0db8eac7f3c4b83e7a78e'
+  '2.3.0'='7deae1d64a883fe90efec294d036649403e265baa44dc6262f8a51aed182b584'
+  '2.2.0'='19f251eab33ac3323455f30b78e191b1d86dcd9f2a9c803dfd4d5c3199fb905d'
+  '2.1.1'='06ea6912a4216af54f28399d7932f25d2489870e30666883652e4e2088b57301'
+  '2.1.0'='b3d71fd0ca7e7213afab08d4d3a1a0d8f4c33cd000688c8e85c986f3375acb79'
 }
 
-$AppRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SelfPath = $MyInvocation.MyCommand.Path
-$ConfigPath = Join-Path $AppRoot 'config.json'
-$CurrentPath = Join-Path $AppRoot 'current.json'
-$VersionsDir = Join-Path $AppRoot 'versions'
-$LogsDir = Join-Path $AppRoot 'logs'
-$LogFile = Join-Path $LogsDir 'updater.log'
-
-New-Item -ItemType Directory -Force -Path $VersionsDir, $LogsDir | Out-Null
-
-function Write-Log {
-  param([string]$Message)
-  $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+function Valid-Version([string]$v) { return $v -cmatch '^(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})$' }
+function Read-JsonFile([string]$File,[int]$Limit=65536) {
+  $item=Get-Item -LiteralPath $File -ErrorAction Stop
+  if($item.PSIsContainer -or $item.Length -gt $Limit -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){ throw '本地清单不安全或过大' }
+  return [IO.File]::ReadAllText($item.FullName) | ConvertFrom-Json
+}
+function Read-State([string]$Root) {
+  $file=Join-Path $Root 'current.json'
+  if(-not [IO.File]::Exists($file)){return [PSCustomObject]@{current='';previous=''}}
+  $s=Read-JsonFile $file
+  $a=[string]$s.current;$b=[string]$s.version;$prev=[string]$s.previous
+  if($a -and $b -and $a -cne $b){throw '本地两个版本指针不一致，未改动文件'}
+  $cur=if($a){$a}else{$b}
+  if(($cur -and -not (Valid-Version $cur)) -or ($prev -and -not (Valid-Version $prev))){throw '本地版本格式错误'}
+  return [PSCustomObject]@{current=$cur;previous=$prev}
+}
+function Assert-Folder([string]$Path) {
+  $f=Get-Item -LiteralPath $Path -ErrorAction Stop
+  if(-not $f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw '拒绝非普通软件目录'}
+}
+function Assert-Manifest($M) {
+  $v=[string]$M.version
+  if($M.schema -ne 2 -or $M.channel -cne $Channel -or -not (Valid-Version $v) -or
+     $M.file -cne ("stable/v"+$v+"/index.html") -or $M.tag -cne ("v"+$v) -or
+     $M.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $M.size -lt 1024 -or $M.size -gt $MaxHtml -or
+     -not (Valid-Version ([string]$M.min_updater_version)) -or
+     ([Version]$M.min_updater_version -gt [Version]$UpdaterVersion)){
+    throw '新频道清单无效；未写版本指针'
+  }
+}
+function Get-Sha([string]$file) { return (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Find-Local([string]$Root,[string]$Version) {
+  if(-not (Valid-Version $Version)){return $null}
   try {
-    Add-Content -Path $LogFile -Value $line -Encoding UTF8
-    if (Test-Path $LogFile) {
-      $lines = Get-Content -Path $LogFile -Encoding UTF8
-      if ($lines.Count -gt 200) {
-        $lines | Select-Object -Last 200 | Set-Content -Path $LogFile -Encoding UTF8
-      }
-    }
-  } catch {}
+    $versions=Join-Path $Root 'versions';Assert-Folder $versions
+    $dir=Join-Path $versions $Version;Assert-Folder $dir
+    $name=Join-Path $dir 'index.html'
+    $stat=Get-Item -LiteralPath $name
+    if($stat.PSIsContainer -or $stat.Length -gt $MaxHtml -or ($stat.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $null}
+    if($Version -ceq '2.11.0' -and (Get-Sha $name) -ceq $Baseline){return $name}
+    if($LegacyHashes -and $LegacyHashes.ContainsKey($Version) -and (Get-Sha $name) -ceq $LegacyHashes[$Version]){return $name}
+    $manifest=Read-JsonFile (Join-Path $dir 'manifest.json')
+    Assert-Manifest $manifest
+    if($manifest.version -cne $Version -or $manifest.size -ne $stat.Length -or (Get-Sha $name) -cne $manifest.sha256){return $null}
+    return $name
+  }catch{return $null}
 }
-
-function Save-JsonNoBom {
-  param([string]$Path, $Object)
-  $json = $Object | ConvertTo-Json -Depth 6
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
-}
-
-function Compare-SemVer {
-  param([string]$A, [string]$B)
-  if ([string]::IsNullOrWhiteSpace($A) -and [string]::IsNullOrWhiteSpace($B)) { return 0 }
-  if ([string]::IsNullOrWhiteSpace($A)) { return -1 }
-  if ([string]::IsNullOrWhiteSpace($B)) { return 1 }
-  $pa = ($A -replace '[^0-9.]', '').Split('.') | ForEach-Object { [int]($_ -as [int]) }
-  $pb = ($B -replace '[^0-9.]', '').Split('.') | ForEach-Object { [int]($_ -as [int]) }
-  $len = [Math]::Max($pa.Count, $pb.Count)
-  for ($i = 0; $i -lt $len; $i++) {
-    $va = if ($i -lt $pa.Count) { $pa[$i] } else { 0 }
-    $vb = if ($i -lt $pb.Count) { $pb[$i] } else { 0 }
-    if ($va -gt $vb) { return 1 }
-    if ($va -lt $vb) { return -1 }
-  }
-  return 0
-}
-
-function Ensure-SilentLaunchers {
-  param([string]$AppName = '双表核对')
-  try {
-    $vbsPath = Join-Path $AppRoot 'launch.vbs'
-    $wscriptExe = "$env:WINDIR\System32\wscript.exe"
-    $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $hasVbs = Test-Path $vbsPath
-
-    $baseKey = 'HKCU:\Software\Classes\xlsxpaircheck'
-    $cmdKey = "$baseKey\shell\open\command"
-    $expectedCmd = if ($hasVbs) {
-      "`"$wscriptExe`" `"$vbsPath`" -CheckUpdate"
-    } else {
-      "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfPath`" -CheckUpdate"
-    }
-    $curCmd = if (Test-Path $cmdKey) { (Get-ItemProperty -Path $cmdKey -Name '(default)' -ErrorAction SilentlyContinue).'(default)' } else { '' }
-    if ($curCmd -ne $expectedCmd) {
-      New-Item -Path $cmdKey -Force | Out-Null
-      Set-ItemProperty -Path $baseKey -Name '(default)' -Value 'URL:XlsxPairCheck Protocol'
-      New-ItemProperty -Path $baseKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
-      Set-ItemProperty -Path $cmdKey -Name '(default)' -Value $expectedCmd
-    }
-
-    if ($hasVbs) {
-      $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk"
-      if (Test-Path $shortcutPath) {
-        $wsh = New-Object -ComObject WScript.Shell
-        $sc = $wsh.CreateShortcut($shortcutPath)
-        $wantArgs = "`"$vbsPath`""
-        if ($sc.TargetPath -ne $wscriptExe -or $sc.Arguments -ne $wantArgs) {
-          $sc.TargetPath = $wscriptExe
-          $sc.Arguments = $wantArgs
-          $sc.Save()
-          Write-Log '桌面快捷方式已切换为无黑框静默启动'
-        }
-      }
-    }
-  } catch {}
-}
-
-function Load-UpdaterConfig {
-  $fallback = [PSCustomObject]@{
-    appName = '双表核对'
-    installDirName = 'XlsxPairCheck'
-    configVersion = '2.2.0'
-    timeoutSec = 12
-    downloadTimeoutSec = 75
-    keepVersions = 3
-    mirrors = @(
-      'https://hk.gh-proxy.org/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
-      'https://gh-proxy.com/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
-      'https://gh-proxy.org/https://raw.githubusercontent.com/Gashen0/xlsx-pair-check/main',
-      'https://cdn.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://jsdelivr.b-cdn.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://fastly.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://testingcf.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://gcore.jsdelivr.net/gh/Gashen0/xlsx-pair-check@main',
-      'https://gashen0.github.io/xlsx-pair-check'
-    )
-  }
-  try {
-    if (Test-Path $ConfigPath) {
-      $loaded = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
-      if ($loaded -and $loaded.mirrors -and $loaded.mirrors.Count -gt 0) {
-        return $loaded
-      }
-    }
-  } catch {
-    Write-Log "读取 config.json 失败，使用内置兜底源: $($_.Exception.Message)"
-  }
-  return $fallback
-}
-
-function Find-Browser {
-  $candidates = @(
-    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
-    "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe",
-    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
-  )
-  foreach ($p in $candidates) {
-    if ($p -and (Test-Path $p)) { return $p }
-  }
-  return $null
-}
-
-function Ensure-KdocsBridge {
-  $bridgePath = Join-Path $AppRoot 'kdocs_bridge.ps1'
-  if (-not (Test-Path $bridgePath)) { return }
-  $healthUrl = 'http://127.0.0.1:18421/health'
-  $diskVer = ''
-  try {
-    $head = Get-Content -Path $bridgePath -TotalCount 10 -Encoding UTF8 -ErrorAction SilentlyContinue | Out-String
-    if ($head -match '\$BridgeVersion\s*=\s*''([^'']+)''') { $diskVer = $Matches[1] }
-  } catch {}
-  $getRunningVer = {
-    try {
-      $r = [System.Net.HttpWebRequest]::Create($healthUrl)
-      $r.Method = 'GET'
-      $r.Timeout = 450
-      $resp = $r.GetResponse()
-      $code = [int]$resp.StatusCode
-      $body = ''
-      if ($code -eq 200) {
-        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-        $body = $sr.ReadToEnd()
-        $sr.Close()
-      }
-      $resp.Close()
-      if ($code -eq 200) {
-        try {
-          $obj = $body | ConvertFrom-Json
-          if ($obj -and $obj.version) { return [string]$obj.version }
-        } catch {}
-        return 'unknown'
-      }
-      return $null
-    } catch { return $null }
-  }
-  $runVer = & $getRunningVer
-  if ($null -ne $runVer) {
-    if (-not $diskVer -or $runVer -eq $diskVer) { return }
-    Write-Log "检测到旧版桥接服务 (运行中: $runVer, 磁盘: $diskVer)，正在自动重启更新"
-    try {
-      Get-CimInstance Win32_Process -Filter 'Name="powershell.exe"' -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'kdocs_bridge\.ps1' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-      Start-Sleep -Milliseconds 300
-    } catch {}
-  }
-  try {
-    $vbsPath = Join-Path $AppRoot 'launch.vbs'
-    $wscriptExe = "$env:WINDIR\System32\wscript.exe"
-    if ((Test-Path $vbsPath) -and (Test-Path $wscriptExe)) {
-      Start-Process -FilePath $wscriptExe -ArgumentList "`"$vbsPath`" -Bridge" | Out-Null
-    } else {
-      $psExe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
-      Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$bridgePath`"" | Out-Null
-    }
-    for ($i = 0; $i -lt 12; $i++) {
-      Start-Sleep -Milliseconds 150
-      if ($null -ne (& $getRunningVer)) {
-        Write-Log "金山云端本地桥接服务已启动 (127.0.0.1:18421, v$diskVer)"
-        return
-      }
-    }
-    Write-Log '已触发金山云端本地桥接服务后台启动'
-  } catch {
-    Write-Log "启动金山云端桥接失败: $($_.Exception.Message)"
+function Put-AtomicJson([string]$File,$Value) {
+  $id=[Guid]::NewGuid().ToString('N')
+  $tmp=$File+'.pending-'+$id
+  $backup=$File+'.replaced-'+$id
+  try{
+    [IO.File]::WriteAllText($tmp,($Value | ConvertTo-Json -Depth 8 -Compress),(New-Object Text.UTF8Encoding $false))
+    if([IO.File]::Exists($File)){[IO.File]::Replace($tmp,$File,$backup)}
+    else{[IO.File]::Move($tmp,$File)}
+  }finally{
+    if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}
+    try{if([IO.File]::Exists($backup)){[IO.File]::Delete($backup)}}catch{}
   }
 }
-
-function Launch-AppHtml {
-  param([string]$HtmlPath)
-  Ensure-KdocsBridge
-  $uri = ([System.Uri]$HtmlPath).AbsoluteUri
-  $browser = Find-Browser
-  if ($browser) {
-    Write-Log "启动应用窗口 ($browser): $uri"
-    Start-Process -FilePath $browser -ArgumentList "--app=$uri"
-  } else {
-    Write-Log "未检测到 Edge/Chrome，使用默认浏览器打开: $HtmlPath"
-    Start-Process -FilePath $HtmlPath
-  }
-}
-
-function New-HttpRequest {
-  param([string]$Url, [int]$TimeoutSec, [switch]$NoProxy)
-  $req = [System.Net.HttpWebRequest]::Create($Url)
-  $req.Method = 'GET'
-  $req.Timeout = $TimeoutSec * 1000
-  $req.ReadWriteTimeout = $TimeoutSec * 1000
-  $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
-  $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-  $req.Headers.Add('Cache-Control', 'no-cache')
-  $req.Headers.Add('Pragma', 'no-cache')
-  if ($NoProxy) {
-    $req.Proxy = $null
-  } else {
-    try {
-      $proxy = [System.Net.WebRequest]::GetSystemWebProxy()
-      if ($proxy) {
-        $proxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
-        $req.Proxy = $proxy
-      }
-    } catch {}
-  }
-  return $req
-}
-
-function Resolve-AssetUrl {
-  param([string]$BaseUrl, [string]$Tag, [string]$RelFile, [long]$Ts)
-  $cleanBase = $BaseUrl.TrimEnd('/')
-  if ($cleanBase -match '(jsdelivr\.net|jsdelivr\.b-cdn\.net|jsd\.onmicrosoft\.cn)' -and -not [string]::IsNullOrWhiteSpace($Tag)) {
-    $taggedBase = $cleanBase -replace '@[^/]+$', "@$Tag"
-    return "$taggedBase/$RelFile"
-  }
-  if ($cleanBase -match 'raw\.githubusercontent\.com' -and -not [string]::IsNullOrWhiteSpace($Tag)) {
-    $taggedBase = $cleanBase -replace '/main$', "/$Tag"
-    return "$taggedBase/$RelFile"
-  }
-  return "$cleanBase/${RelFile}?t=$Ts"
-}
-
-function Wait-UiTask {
-  param([System.Threading.Tasks.Task]$Task, [int]$TimeoutMs, [scriptblock]$ShouldAbort)
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread)
-  if ($disp) {
-    $frame = New-Object System.Windows.Threading.DispatcherFrame
-    $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
-    $timer.Interval = [TimeSpan]::FromMilliseconds(25)
-    $timer.Tag = [PSCustomObject]@{
-      Task = $Task
-      Frame = $frame
-      Sw = $sw
-      TimeoutMs = $TimeoutMs
-      ShouldAbort = $ShouldAbort
-    }
-    $timer.Add_Tick({
-      param($sender, $e)
-      $st = $sender.Tag
-      if ($st.Task.IsCompleted -or ($st.TimeoutMs -gt 0 -and $st.Sw.ElapsedMilliseconds -ge $st.TimeoutMs)) {
-        $sender.Stop()
-        $st.Frame.Continue = $false
-        return
-      }
-      if ($st.ShouldAbort -and (& $st.ShouldAbort)) {
-        $sender.Stop()
-        $st.Frame.Continue = $false
-      }
-    })
-    $timer.Start()
-    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
-    $timer.Stop()
-  } else {
-    while (-not $Task.IsCompleted -and ($TimeoutMs -le 0 -or $sw.ElapsedMilliseconds -lt $TimeoutMs)) {
-      if ($ShouldAbort -and (& $ShouldAbort)) { break }
-      Start-Sleep -Milliseconds 30
-    }
-  }
-  return $Task.IsCompleted
-}
-
-function Wait-UiDecision {
-  param([scriptblock]$IsDone)
-  $frame = New-Object System.Windows.Threading.DispatcherFrame
-  $script:DecisionFrame = $frame
-  try {
-    if (-not (& $IsDone)) {
-      [System.Windows.Threading.Dispatcher]::PushFrame($frame)
-    }
-  } finally {
-    $script:DecisionFrame = $null
-  }
-}
-
-function Pause-UiNonBlocking {
-  param([int]$Milliseconds)
-  $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread)
-  if (-not $disp) { Start-Sleep -Milliseconds $Milliseconds; return }
-  $frame = New-Object System.Windows.Threading.DispatcherFrame
-  $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
-  $timer.Interval = [TimeSpan]::FromMilliseconds($Milliseconds)
-  $timer.Tag = $frame
-  $timer.Add_Tick({
-    param($sender, $e)
-    $sender.Stop()
-    $sender.Tag.Continue = $false
+function Set-Pointer([string]$Root,[string]$Current,[string]$Previous,[bool]$HoldUpdate=$false) {
+  if(-not (Find-Local $Root $Current)){throw '目标未通过完整校验，未改版本指针'}
+  if($Previous -and -not (Find-Local $Root $Previous)){throw '找不到已验证旧版本，未改版本指针'}
+  Put-AtomicJson (Join-Path $Root 'current.json') ([ordered]@{
+    current=$Current;version=$Current;previous=$Previous;hold_update=$HoldUpdate;updated_at=[DateTime]::UtcNow.ToString('o')
   })
-  $timer.Start()
-  [System.Windows.Threading.Dispatcher]::PushFrame($frame)
-  $timer.Stop()
 }
-
-function Invoke-FastDownload {
-  param([string]$Url, [string]$OutFile, [int]$TimeoutSec, [long]$ExpectedSize = 0, [scriptblock]$OnProgress = $null, [switch]$NoProxy, [scriptblock]$ShouldAbort = $null)
-  $connectMs = [Math]::Min(8000, [Math]::Max(4000, $TimeoutSec * 1000))
-  $readMs = [Math]::Min(15000, [Math]::Max(8000, $TimeoutSec * 1000))
-  $req = New-HttpRequest -Url $Url -TimeoutSec ([Math]::Max(8, [int]($connectMs / 1000))) -NoProxy:$NoProxy
-  $req.ReadWriteTimeout = $readMs
-  $resp = $null
-  $inStream = $null
-  $outStream = $null
-  try {
-    $respTask = $req.GetResponseAsync()
-    $okConn = Wait-UiTask -Task $respTask -TimeoutMs $connectMs -ShouldAbort $ShouldAbort
-    if (-not $okConn) {
-      try { $req.Abort() } catch {}
-      if ($ShouldAbort -and (& $ShouldAbort)) { throw 'USER_CANCELLED' }
-      throw "连接更新源超时 ($([int]($connectMs / 1000))s)"
+function Read-Hold([string]$Root) {
+  $path=Join-Path $Root 'current.json'
+  return [IO.File]::Exists($path) -and ((Read-JsonFile $path).hold_update -eq $true)
+}
+function Commit-Payload([string]$Root,$Manifest,[string]$Stage) {
+  Assert-Manifest $Manifest
+  $verify=Get-Item -LiteralPath $Stage
+  if($verify.PSIsContainer -or $verify.Length -ne $Manifest.size -or
+     ($verify.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-Sha $Stage) -cne $Manifest.sha256){
+     throw '新文件大小或校验码不符，旧版未改动'
+  }
+  $before=Read-State $Root
+  if(-not $before.current -or -not (Find-Local $Root $before.current)){throw '未找到已验旧版本；不能用此安装器处理首次安装'}
+  if([Version]$Manifest.version -le [Version]$before.current){throw '拒绝自动降级或重复升级'}
+  $versions=Join-Path $Root 'versions';Assert-Folder $versions
+  $dest=Join-Path $versions ([string]$Manifest.version)
+  if(-not [IO.Directory]::Exists($dest)){[void][IO.Directory]::CreateDirectory($dest)}
+  Assert-Folder $dest
+  $target=Join-Path $dest 'index.html'
+  $tmp=Join-Path $dest ('index.pending-'+[Guid]::NewGuid().ToString('N'))
+  try{
+    [IO.File]::Copy($Stage,$tmp,$false)
+    if((Get-Sha $tmp) -cne $Manifest.sha256){throw '落盘复核失败，未切版本'}
+    if([IO.File]::Exists($target)){
+      if((Get-Sha $target) -cne $Manifest.sha256){throw '此版本号已存在不同内容；请联系支持，未覆盖'}
+    }else{[IO.File]::Move($tmp,$target)}
+    Put-AtomicJson (Join-Path $dest 'manifest.json') $Manifest
+    Set-Pointer $Root ([string]$Manifest.version) ([string]$before.current)
+    return $target
+  }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+}
+function Restore-Previous([string]$Root) {
+  $s=Read-State $Root
+  if(-not $s.previous -or $s.current -ceq $s.previous){throw '没有可回退版本'}
+  $old=Find-Local $Root $s.previous
+  if(-not $old){throw '旧版不完整，没有覆盖当前版本'}
+  $proved=Find-Local $Root $s.current
+  $previous=if($proved){$s.current}else{''}
+  Set-Pointer $Root $s.previous $previous $true
+  return $old
+}
+function Read-ChannelAsset([string]$Base,[string]$Rel,[string]$To,[long]$Limit,[int]$Ms) {
+  if($Base -cnotin $Source -or $Rel -cnotmatch '^stable/(?:manifest-v2\.json|v\d{1,4}\.\d{1,4}\.\d{1,4}/index\.html)$'){
+     throw '拒绝从频道外获取文件'
+  }
+  $req=[Net.HttpWebRequest]::Create("$Base/$Rel")
+  $req.Timeout=15000;$req.ReadWriteTimeout=12000;$req.AllowAutoRedirect=$false
+  $req.UserAgent='XiaoJing-StableUpdater/2.10.5'
+  $response=$null;$input=$null;$writer=$null;$timer=[Diagnostics.Stopwatch]::StartNew()
+  try{
+    $response=$req.GetResponse()
+    if([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt $Limit){throw '远端内容长度或状态无效'}
+    $input=$response.GetResponseStream()
+    $writer=[IO.File]::Open($To,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    $buf=New-Object byte[] 65536;$size=0L
+    while(($n=$input.Read($buf,0,$buf.Length)) -gt 0){
+      $size+=$n
+      if($size -gt $Limit -or $timer.ElapsedMilliseconds -gt $Ms){throw '下载超限或超时'}
+      $writer.Write($buf,0,$n)
     }
-    if ($respTask.IsFaulted) {
-      throw $respTask.Exception.GetBaseException()
-    }
-    $resp = $respTask.Result
-    $total = [long]$resp.ContentLength
-    $effectiveTotal = if ($total -gt 0) { $total } elseif ($ExpectedSize -gt 0) { $ExpectedSize } else { 0 }
-    $inStream = $resp.GetResponseStream()
-    $outStream = [System.IO.File]::Create($OutFile)
-    $buf = New-Object byte[] 65536
-    $done = [long]0
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $lastMs = [long]0
-    $lastDone = [long]0
-    $speedBps = [double]0
-    while ($true) {
-      if ($ShouldAbort -and (& $ShouldAbort)) {
-        try { $req.Abort() } catch {}
-        throw 'USER_CANCELLED'
-      }
-      $readTask = $inStream.ReadAsync($buf, 0, $buf.Length)
-      $okRead = Wait-UiTask -Task $readTask -TimeoutMs $readMs -ShouldAbort $ShouldAbort
-      if (-not $okRead) {
-        try { $req.Abort() } catch {}
-        if ($ShouldAbort -and (& $ShouldAbort)) { throw 'USER_CANCELLED' }
-        throw "下载数据流超时 ($([int]($readMs / 1000))s)"
-      }
-      if ($readTask.IsFaulted) {
-        throw $readTask.Exception.GetBaseException()
-      }
-      $read = [int]$readTask.Result
-      if ($read -le 0) { break }
-      $outStream.Write($buf, 0, $read)
-      $done += $read
-      $nowMs = $sw.ElapsedMilliseconds
-      if (($nowMs - $lastMs) -ge 100) {
-        $dtSec = [Math]::Max(0.05, ($nowMs - $lastMs) / 1000.0)
-        $instBps = ($done - $lastDone) / $dtSec
-        $speedBps = if ($speedBps -gt 0) { ($speedBps * 0.65) + ($instBps * 0.35) } else { $instBps }
-        $lastMs = $nowMs
-        $lastDone = $done
-        if ($OnProgress) { & $OnProgress $done $effectiveTotal ([long]$speedBps) }
-      }
-    }
-    $avgBps = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [long]($done / $sw.Elapsed.TotalSeconds) } else { [long]$speedBps }
-    if ($OnProgress) { & $OnProgress $done $effectiveTotal $avgBps }
-  } finally {
-    if ($outStream) { $outStream.Dispose() }
-    if ($inStream) { $inStream.Dispose() }
-    if ($resp) { $resp.Close() }
+    $writer.Flush($true)
+  }finally{
+    if($writer){$writer.Dispose()}
+    if($input){$input.Dispose()}
+    if($response){$response.Dispose()}
   }
 }
-
-function Download-VerifiedAsset {
-  param([string[]]$Mirrors, [string]$Tag, [string]$RelFile, [string]$ExpectedSha, [string]$DestPath, [int]$TimeoutSec, [scriptblock]$OnProgress, [long]$ExpectedSize = 0, [scriptblock]$OnStatus = $null, [bool]$PreferNoProxy = $false, [scriptblock]$ShouldAbort = $null)
-  $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  $expected = ([string]$ExpectedSha).ToLowerInvariant()
-  $totalMirrors = $Mirrors.Count
-  $passes = if ($PreferNoProxy) { @($true, $false) } else { @($false, $true) }
-  foreach ($useNoProxy in $passes) {
-    $idx = 0
-    $modeLabel = if ($useNoProxy) { '直连' } else { '默认' }
-    foreach ($m in $Mirrors) {
-      if ($ShouldAbort -and (& $ShouldAbort)) { return $null }
-      $idx++
-      if ($OnStatus) { & $OnStatus $idx $totalMirrors $m }
-      $url = Resolve-AssetUrl -BaseUrl $m -Tag $Tag -RelFile $RelFile -Ts $ts
-      $tmpFile = Join-Path $env:TEMP ("xlsx_pair_check_" + [Guid]::NewGuid().ToString('N') + ".tmp")
-      Write-Log "尝试下载 ${RelFile} ($modeLabel): $url"
-      try {
-        Invoke-FastDownload -Url $url -OutFile $tmpFile -TimeoutSec $TimeoutSec -ExpectedSize $ExpectedSize -OnProgress $OnProgress -NoProxy:$useNoProxy -ShouldAbort $ShouldAbort
-        $actual = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actual -ne $expected) {
-          throw "SHA-256 校验失败 (expected=$expected, actual=$actual)"
-        }
-        $parent = Split-Path -Parent $DestPath
-        if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-        Move-Item -Force -Path $tmpFile -Destination $DestPath
-        return $m
-      } catch {
-        if ($_.Exception.Message -eq 'USER_CANCELLED') {
-          if (Test-Path $tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpFile }
-          return $null
-        }
-        Write-Log "下载/校验失败 ($modeLabel, $url): $($_.Exception.Message)"
-        if (Test-Path $tmpFile) { Remove-Item -Force -ErrorAction SilentlyContinue $tmpFile }
-      }
-    }
-  }
-  return $null
+function Open-PayloadRange([string]$Url,[long]$First,[long]$Last,[string]$ETag,[int]$Timeout) {
+  $req=[Net.HttpWebRequest]::Create($Url)
+  $req.Timeout=$Timeout;$req.ReadWriteTimeout=$Timeout
+  $req.AllowAutoRedirect=$false;$req.UserAgent='XiaoJing-StableUpdater/2.10.5'
+  $req.AutomaticDecompression=[Net.DecompressionMethods]::None
+  $req.AddRange($First,$Last)
+  if($ETag){$req.Headers['If-Range']=$ETag}
+  $req.GetResponse()
 }
-
-function Pump-Ui {
-  try {
-    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
-      [Action]{},
-      [System.Windows.Threading.DispatcherPriority]::Background
-    )
-  } catch {}
-}
-
-function Check-MirrorsParallel {
-  param($Config, [int]$TimeoutSec, [scriptblock]$OnTick, [switch]$NoProxy)
-  $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  $jobs = @()
-  foreach ($mirror in $Config.mirrors) {
-    $baseUrl = $mirror.TrimEnd('/')
-    $manifestUrl = "$baseUrl/manifest.json?t=$ts"
-    try {
-      $req = New-HttpRequest -Url $manifestUrl -TimeoutSec $TimeoutSec -NoProxy:$NoProxy
-      $task = $req.GetResponseAsync()
-      $jobs += [PSCustomObject]@{ baseUrl = $baseUrl; req = $req; task = $task; doneMs = -1 }
-    } catch {
-      Write-Log "并发请求创建失败 ($baseUrl): $($_.Exception.Message)"
-    }
+function Write-VerifiedSpan($Response,[long]$First,[long]$Last,[long]$Size,[string]$ETag,$Destination,$Clock,[int]$Budget) {
+  $length=$Last-$First+1
+  $tag=[string]$Response.Headers['ETag']
+  # Never append an unbounded 200, redirect, wrong generation or overlapping byte range.
+  if([int]$Response.StatusCode -ne 206 -or $Response.Headers['Content-Range'] -cne "bytes $First-$Last/$Size" -or
+     $Response.ContentLength -ne $length -or $tag -cnotmatch '^"[^"\r\n]{1,126}"$' -or ($ETag -and $tag -cne $ETag)){
+      throw '更新服务器不支持可验证续传或返回不同的版本；未改动旧版'
   }
-
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $limitMs = ($TimeoutSec * 1000) + 600
-  $aborted = $false
-  $disp = if ($OnTick) { [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread) } else { $null }
-  if ($disp) {
-    $frame = New-Object System.Windows.Threading.DispatcherFrame
-    $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
-    $timer.Interval = [TimeSpan]::FromMilliseconds(25)
-    $timer.Tag = [PSCustomObject]@{
-      Jobs = $jobs
-      Frame = $frame
-      Sw = $sw
-      LimitMs = $limitMs
-      OnTick = $OnTick
-      Aborted = $false
+  $enc=[string]$Response.Headers['Content-Encoding']
+  if($enc -and $enc -ine 'identity'){throw '更新服务器返回了未声明的编码；未改动旧版'}
+  if($Destination.Length -ne $First){throw '暂存长度与已验范围不符'}
+  $Destination.Position=$First
+  $input=$Response.GetResponseStream()
+  try{
+    $buf=New-Object byte[] 65536;$left=$length
+    while($left -gt 0){
+      if($Clock.ElapsedMilliseconds -ge $Budget){throw '下载超过总时限；保留现用旧版'}
+      $take=[int][Math]::Min($buf.Length,$left)
+      $n=$input.Read($buf,0,$take)
+      if($n -le 0){throw '更新分段未收全'}
+      if($Clock.ElapsedMilliseconds -ge $Budget){throw '下载超过总时限；保留现用旧版'}
+      $Destination.Write($buf,0,$n);$left-=$n
     }
-    $timer.Add_Tick({
-      param($sender, $e)
-      $st = $sender.Tag
-      if ($st.OnTick) {
-        $keepGoing = & $st.OnTick
-        if ($keepGoing -eq $false) {
-          $st.Aborted = $true
-          $sender.Stop()
-          $st.Frame.Continue = $false
-          return
+    if($input.ReadByte() -ne -1){throw '更新分段长于服务器声明'}
+  }finally{$input.Dispose()}
+  if($Destination.Length -ne ($Last+1)){throw '写入的更新分段不完整'}
+  return $tag
+}
+function Read-ResumablePayload([string]$Base,[string]$Rel,[string]$To,[long]$Size,[string]$Sha,$Clock,[int]$Budget=720000) {
+  if($Base -cnotin $Source -or $Rel -cnotmatch '^stable/v\d{1,4}\.\d{1,4}\.\d{1,4}/index\.html$' -or
+     $Size -lt 1024 -or $Size -gt $MaxHtml -or $Sha -cnotmatch '^[a-f0-9]{64}$'){
+      throw '拒绝从更新频道白名单以外下载'
+  }
+  $writer=[IO.File]::Open($To,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+  $offset=0L;$etag='';$accepted=$false
+  try{
+    while($offset -lt $Size){
+      $last=[Math]::Min($offset+4194304-1,$Size-1)
+      $spanOk=$false
+      for($attempt=0;$attempt -lt 4;$attempt++){
+        if($Clock.ElapsedMilliseconds -ge $Budget){throw '下载超过总时限；保留现用旧版'}
+        $response=$null
+        try{
+          $ms=[int][Math]::Min(22000,$Budget-$Clock.ElapsedMilliseconds)
+          if($ms -lt 1000){throw '下载超过总时限'}
+          $response=Open-PayloadRange "$Base/$Rel" $offset $last $etag $ms
+          $etag=Write-VerifiedSpan $response $offset $last $Size $etag $writer $Clock $Budget
+          $spanOk=$true;break
+        }catch{
+          if($_.Exception.InnerException -and $_.Exception.InnerException.Response){$_.Exception.InnerException.Response.Dispose()}
+          # A partially received segment is never accepted. Retain preceding successful ranges.
+          $writer.SetLength($offset);$writer.Position=$offset
+          if($attempt -eq 3){throw}
+          $pause=[int][Math]::Min(800*(1+$attempt),[Math]::Max(0,$Budget-$Clock.ElapsedMilliseconds))
+          if($pause -gt 0){Start-Sleep -Milliseconds $pause}
+        }finally{
+          if($response){$response.Dispose()}
         }
       }
-      $nowMs = [long]$st.Sw.ElapsedMilliseconds
-      foreach ($j in $st.Jobs) {
-        if ($j.doneMs -lt 0 -and $j.task.IsCompleted) { $j.doneMs = $nowMs }
-      }
-      $pendingCount = @($st.Jobs | Where-Object { -not $_.task.IsCompleted }).Count
-      if ($pendingCount -eq 0 -or $nowMs -ge $st.LimitMs) {
-        $sender.Stop()
-        $st.Frame.Continue = $false
-      }
-    })
-    $timer.Start()
-    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
-    $timer.Stop()
-    $aborted = [bool]$timer.Tag.Aborted
-  } else {
-    while ($sw.ElapsedMilliseconds -lt $limitMs) {
-      $nowMs = [long]$sw.ElapsedMilliseconds
-      foreach ($j in $jobs) {
-        if ($j.doneMs -lt 0 -and $j.task.IsCompleted) { $j.doneMs = $nowMs }
-      }
-      if ($OnTick) {
-        $keepGoing = & $OnTick
-        if ($keepGoing -eq $false) { $aborted = $true; break }
-      }
-      $pendingCount = @($jobs | Where-Object { -not $_.task.IsCompleted }).Count
-      if ($pendingCount -eq 0) { break }
-      Start-Sleep -Milliseconds 35
+      if(-not $spanOk){throw '分段下载未完成'}
+      $offset=$last+1
     }
-  }
-  if ($aborted) {
-    foreach ($j in $jobs) { try { $j.req.Abort() } catch {} }
-    return $null
-  }
-
-  $candidates = @()
-  foreach ($j in $jobs) {
-    if ($j.task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
-      $resp = $null; $stream = $null; $reader = $null
-      try {
-        $resp = $j.task.Result
-        $stream = $resp.GetResponseStream()
-        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
-        $m = ($reader.ReadToEnd() | ConvertFrom-Json)
-        if ($m.version -and $m.sha256) {
-          $ver = [string]$m.version
-          $ms = if ($j.doneMs -ge 0) { [long]$j.doneMs } else { [long]$sw.ElapsedMilliseconds }
-          Write-Log "镜像返回 v${ver} (${ms}ms): $($j.baseUrl)"
-          $candidates += [PSCustomObject]@{ baseUrl = $j.baseUrl; version = $ver; manifest = $m; elapsedMs = $ms }
-        }
-      } catch {
-        Write-Log "解析镜像清单失败 ($($j.baseUrl)): $($_.Exception.Message)"
-      } finally {
-        if ($reader) { $reader.Dispose() }
-        if ($stream) { $stream.Dispose() }
-        if ($resp) { $resp.Close() }
-      }
-    } else {
-      try { $j.req.Abort() } catch {}
-      $errMsg = if ($j.task.Exception) { $j.task.Exception.GetBaseException().Message } else { '请求超时' }
-      Write-Log "镜像检查失败 ($($j.baseUrl)): $errMsg"
-    }
-  }
-  return @($candidates | Sort-Object elapsedMs)
-}
-
-function Build-DownloadMirrors {
-  param($Candidates, $Config, [string]$BestVer, [string]$BestTag)
-  $mirrorsWithBest = @($Candidates | Where-Object { $_.version -eq $BestVer } | ForEach-Object { $_.baseUrl })
-  if (-not [string]::IsNullOrWhiteSpace($BestTag)) {
-    $otherTagMirrors = @($Config.mirrors | Where-Object { ($_ -match '(jsdelivr\.net|jsdelivr\.b-cdn\.net|jsd\.onmicrosoft\.cn|raw\.githubusercontent\.com)') -and ($mirrorsWithBest -notcontains $_.TrimEnd('/')) })
-    return @($mirrorsWithBest + $otherTagMirrors)
-  }
-  return $mirrorsWithBest
-}
-
-function Sync-ConfigAndUpdater {
-  param($BestManifest, [string[]]$DownloadMirrors, [string]$BestTag, $ConfigRef, [int]$DownloadTimeoutSec, [bool]$SkipSelf)
-  $cfg = $ConfigRef.Value
-  if ($BestManifest.config_version -and $BestManifest.config_sha256) {
-    $localCfgVer = if ($cfg.configVersion) { [string]$cfg.configVersion } else { '0.0.0' }
-    if ((Compare-SemVer ([string]$BestManifest.config_version) $localCfgVer) -gt 0) {
-      $cfgFile = if ($BestManifest.config_file) { [string]$BestManifest.config_file } else { 'config.json' }
-      $cfgUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile $cfgFile `
-        -ExpectedSha $BestManifest.config_sha256 -DestPath $ConfigPath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
-      if ($cfgUsed) {
-        Write-Log "镜像配置已自动同步到 v$($BestManifest.config_version) ($cfgUsed)"
-        $ConfigRef.Value = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
-      }
-    }
-  }
-
-  if (-not $SkipSelf -and $BestManifest.updater_version -and $BestManifest.updater_sha256) {
-    if ((Compare-SemVer ([string]$BestManifest.updater_version) $LocalUpdaterVersion) -gt 0) {
-      $updFile = if ($BestManifest.updater_file) { [string]$BestManifest.updater_file } else { 'updater.ps1' }
-      $tmpUpd = Join-Path $AppRoot 'updater.ps1.new'
-      $updUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile $updFile `
-        -ExpectedSha $BestManifest.updater_sha256 -DestPath $tmpUpd -TimeoutSec $DownloadTimeoutSec -OnProgress $null
-      if ($updUsed -and (Test-Path $tmpUpd)) {
-        Copy-Item -Force $SelfPath (Join-Path $AppRoot 'updater.ps1.bak')
-        Move-Item -Force $tmpUpd $SelfPath
-        Write-Log "更新器已自动升级到 v$($BestManifest.updater_version)"
-      }
-    }
-  }
-
-  if ($BestManifest.launcher_sha256 -and $BestManifest.launcher_file) {
-    $vbsPath = Join-Path $AppRoot 'launch.vbs'
-    $expVbsSha = ([string]$BestManifest.launcher_sha256).ToLowerInvariant()
-    $curVbsSha = if (Test-Path $vbsPath) { (Get-FileHash -Path $vbsPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
-    if ($curVbsSha -ne $expVbsSha) {
-      $vbsUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile ([string]$BestManifest.launcher_file) `
-        -ExpectedSha $expVbsSha -DestPath $vbsPath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
-      if ($vbsUsed) {
-        Write-Log "静默启动器 launch.vbs 已同步 ($vbsUsed)"
-      }
-    }
-  }
-  if ($BestManifest.bridge_sha256 -and $BestManifest.bridge_file) {
-    $bridgePath = Join-Path $AppRoot 'kdocs_bridge.ps1'
-    $expBridgeSha = ([string]$BestManifest.bridge_sha256).ToLowerInvariant()
-    $curBridgeSha = if (Test-Path $bridgePath) { (Get-FileHash -Path $bridgePath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
-    if ($curBridgeSha -ne $expBridgeSha) {
-      $bridgeUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile ([string]$BestManifest.bridge_file) `
-        -ExpectedSha $expBridgeSha -DestPath $bridgePath -TimeoutSec $DownloadTimeoutSec -OnProgress $null
-      if ($bridgeUsed) {
-        Write-Log "金山云端桥接 kdocs_bridge.ps1 已同步 ($bridgeUsed)"
-        try {
-          Get-CimInstance Win32_Process -Filter 'Name="powershell.exe"' -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'kdocs_bridge\.ps1' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        } catch {}
-      }
-    }
-  }
-  $appNm = if ($ConfigRef.Value.appName) { [string]$ConfigRef.Value.appName } else { '双表核对' }
-  Ensure-SilentLaunchers -AppName $appNm
-}
-
-function Create-UpdateDialog {
-  Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
-
-  [xml]$xaml = @"
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="双表核对 · 检查更新" Width="500" SizeToContent="Height"
-        WindowStartupLocation="CenterScreen" WindowStyle="None"
-        AllowsTransparency="True" Background="Transparent" Topmost="True"
-        FontFamily="Microsoft YaHei UI, PingFang SC, Segoe UI">
-  <Window.Resources>
-    <Style x:Key="ModernProgress" TargetType="ProgressBar">
-      <Setter Property="Height" Value="8"/>
-      <Setter Property="Background" Value="#E2E8F0"/>
-      <Setter Property="Foreground">
-        <Setter.Value>
-          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-            <GradientStop Color="#F59E0B" Offset="0"/>
-            <GradientStop Color="#D97706" Offset="1"/>
-          </LinearGradientBrush>
-        </Setter.Value>
-      </Setter>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="ProgressBar">
-            <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
-              <Border Background="{TemplateBinding Background}" CornerRadius="4"/>
-              <Border CornerRadius="4" ClipToBounds="True">
-                <Grid x:Name="PART_Track">
-                  <Border x:Name="PART_Indicator" HorizontalAlignment="Left" CornerRadius="4" Background="{TemplateBinding Foreground}"/>
-                </Grid>
-              </Border>
-            </Grid>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsIndeterminate" Value="True">
-                <Setter TargetName="PART_Indicator" Property="Width" Value="130"/>
-                <Trigger.EnterActions>
-                  <BeginStoryboard x:Name="IndetAnim">
-                    <Storyboard RepeatBehavior="Forever" AutoReverse="True">
-                      <ThicknessAnimation Storyboard.TargetName="PART_Indicator"
-                        Storyboard.TargetProperty="Margin"
-                        From="-30,0,0,0" To="330,0,0,0" Duration="0:0:0.9"/>
-                    </Storyboard>
-                  </BeginStoryboard>
-                </Trigger.EnterActions>
-                <Trigger.ExitActions>
-                  <StopStoryboard BeginStoryboardName="IndetAnim"/>
-                </Trigger.ExitActions>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
-    <Style x:Key="PrimaryBtn" TargetType="Button">
-      <Setter Property="Background" Value="#0F172A"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="FontSize" Value="13"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Padding" Value="18,0"/>
-      <Setter Property="Height" Value="36"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9" SnapsToDevicePixels="True">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Bd" Property="Background" Value="#1E293B"/>
-              </Trigger>
-              <Trigger Property="IsEnabled" Value="False">
-                <Setter TargetName="Bd" Property="Background" Value="#CBD5E1"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
-    <Style x:Key="GhostBtn" TargetType="Button">
-      <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="Foreground" Value="#475569"/>
-      <Setter Property="BorderBrush" Value="#CBD5E1"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="FontSize" Value="13"/>
-      <Setter Property="FontWeight" Value="Medium"/>
-      <Setter Property="Padding" Value="16,0"/>
-      <Setter Property="Height" Value="36"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="9" SnapsToDevicePixels="True">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Bd" Property="Background" Value="#F8FAFC"/>
-                <Setter TargetName="Bd" Property="BorderBrush" Value="#94A3B8"/>
-              </Trigger>
-              <Trigger Property="IsEnabled" Value="False">
-                <Setter Property="Opacity" Value="0.5"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
-    <Style x:Key="CloseBtn" TargetType="Button">
-      <Setter Property="Width" Value="28"/>
-      <Setter Property="Height" Value="28"/>
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Foreground" Value="#64748B"/>
-      <Setter Property="FontSize" Value="15"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="14">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Bd" Property="Background" Value="#F1F5F9"/>
-                <Setter Property="Foreground" Value="#0F172A"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-  </Window.Resources>
-
-  <Border Margin="18" Background="#FFFFFF" CornerRadius="16" BorderBrush="#E2E8F0" BorderThickness="1">
-    <Border.Effect>
-      <DropShadowEffect BlurRadius="22" ShadowDepth="6" Direction="270" Opacity="0.18" Color="#0F172A"/>
-    </Border.Effect>
-    <StackPanel>
-      <!-- Draggable Header -->
-      <Border x:Name="DragBar" Background="#FAFBFC" CornerRadius="16,16,0,0" BorderBrush="#F1F5F9" BorderThickness="0,0,0,1" Padding="20,15">
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="Auto"/>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-
-          <!-- Option 1 Amber Dual-Sheet Brand Icon -->
-          <Border Grid.Column="0" Width="36" Height="36" CornerRadius="10" Margin="0,0,12,0">
-            <Border.Background>
-              <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                <GradientStop Color="#F59E0B" Offset="0"/>
-                <GradientStop Color="#D97706" Offset="1"/>
-              </LinearGradientBrush>
-            </Border.Background>
-            <Canvas Width="24" Height="24">
-              <Rectangle Canvas.Left="3" Canvas.Top="4" Width="8" Height="16" RadiusX="1.6" RadiusY="1.6" Stroke="#FFFFFF" StrokeThickness="1.8"/>
-              <Rectangle Canvas.Left="13" Canvas.Top="4" Width="8" Height="16" RadiusX="1.6" RadiusY="1.6" Stroke="#FFFFFF" StrokeThickness="1.8"/>
-              <Rectangle Canvas.Left="4.6" Canvas.Top="10.2" Width="4.8" Height="2.6" RadiusX="0.6" RadiusY="0.6" Fill="#FEF08A"/>
-              <Rectangle Canvas.Left="14.6" Canvas.Top="10.2" Width="4.8" Height="2.6" RadiusX="0.6" RadiusY="0.6" Fill="#FEF08A"/>
-              <Line X1="5" Y1="7.5" X2="9" Y2="7.5" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-              <Line X1="15" Y1="7.5" X2="19" Y2="7.5" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-              <Line X1="5" Y1="16" X2="9" Y2="16" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-              <Line X1="15" Y1="16" X2="19" Y2="16" Stroke="#FFFFFF" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-            </Canvas>
-          </Border>
-
-          <StackPanel Grid.Column="1" VerticalAlignment="Center">
-            <TextBlock x:Name="TxtTitle" Text="双表核对 · 软件更新" FontSize="15" FontWeight="Bold" Foreground="#0F172A"/>
-            <TextBlock x:Name="TxtSub" Text="智能比对与一键标黄工具" FontSize="11.5" Foreground="#64748B" Margin="0,2,0,0"/>
-          </StackPanel>
-
-          <Border Grid.Column="2" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="12" Padding="10,4" VerticalAlignment="Center" Margin="0,0,8,0">
-            <TextBlock x:Name="TxtVerPill" Text="检查中" FontSize="11.5" FontWeight="SemiBold" Foreground="#B45309"/>
-          </Border>
-
-          <Button x:Name="BtnClose" Grid.Column="3" Style="{StaticResource CloseBtn}" Content="×" VerticalAlignment="Center"/>
-        </Grid>
-      </Border>
-
-      <!-- Body -->
-      <StackPanel Margin="22,18,22,20">
-        <Grid Margin="0,0,0,10">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <TextBlock x:Name="TxtStatus" Grid.Column="0" Text="正在并发检测更新源…" FontSize="13.5" FontWeight="SemiBold" Foreground="#1E293B" TextTrimming="CharacterEllipsis"/>
-          <TextBlock x:Name="TxtPct" Grid.Column="1" Text="" FontSize="12.5" FontWeight="SemiBold" Foreground="#D97706" Margin="10,0,0,0"/>
-        </Grid>
-
-        <ProgressBar x:Name="Prog" Style="{StaticResource ModernProgress}" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,14"/>
-
-        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="10" Padding="14,12" Height="116" Margin="0,0,0,16">
-          <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <TextBlock x:Name="TxtNotes" Text="正在对比远程版本清单，请稍候…" FontSize="12.5" Foreground="#334155" TextWrapping="Wrap" LineHeight="20"/>
-          </ScrollViewer>
-        </Border>
-
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <TextBlock x:Name="TxtHint" Grid.Column="0" Text="本地数据不上传服务器" FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center"/>
-          <Button x:Name="BtnCancel" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="取消" Margin="0,0,10,0"/>
-          <Button x:Name="BtnUpdate" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Content="立即更新" Visibility="Collapsed"/>
-        </Grid>
-      </StackPanel>
-    </StackPanel>
-  </Border>
-</Window>
-"@
-
-  $reader = New-Object System.Xml.XmlNodeReader $xaml
-  $win = [System.Windows.Markup.XamlReader]::Load($reader)
-  $icoLocal = Join-Path $AppRoot 'app.ico'
-  if (Test-Path $icoLocal) {
-    try { $win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]::new($icoLocal)) } catch {}
-  }
-
-  $dragBar = $win.FindName('DragBar')
-  if ($dragBar) {
-    $dragBar.Add_MouseLeftButtonDown({ try { $win.DragMove() } catch {} })
-  }
-
-  return @{
-    Window = $win
-    Title = $win.FindName('TxtTitle')
-    Sub = $win.FindName('TxtSub')
-    VerPill = $win.FindName('TxtVerPill')
-    Status = $win.FindName('TxtStatus')
-    Pct = $win.FindName('TxtPct')
-    Notes = $win.FindName('TxtNotes')
-    Hint = $win.FindName('TxtHint')
-    Prog = $win.FindName('Prog')
-    BtnUpdate = $win.FindName('BtnUpdate')
-    BtnCancel = $win.FindName('BtnCancel')
-    BtnClose = $win.FindName('BtnClose')
+    $writer.Flush($true);$writer.Dispose();$writer=$null
+    if((Get-Item -LiteralPath $To).Length -ne $Size -or (Get-Sha $To) -cne $Sha){throw '完整包哈希不匹配；保留现用旧版'}
+    $accepted=$true
+  }finally{
+    if($writer){$writer.Dispose()}
+    if(-not $accepted -and [IO.File]::Exists($To)){[IO.File]::Delete($To)}
   }
 }
 
-Ensure-SilentLaunchers
-
-$state = if (Test-Path $CurrentPath) {
-  Get-Content -Raw -Encoding UTF8 $CurrentPath | ConvertFrom-Json
-} else {
-  [PSCustomObject]@{ current = ''; previous = ''; updated_at = ''; source_mirror = '' }
+function Ask-Update([string]$Question,[string]$Title) {
+  $dialog=New-Object -ComObject WScript.Shell
+  return ($dialog.Popup($Question,0,$Title,4+32) -eq 6)
+}
+function Show-Update([string]$Message) {
+  $dialog=New-Object -ComObject WScript.Shell
+  [void]$dialog.Popup($Message,0,'双表核对更新',64)
 }
 
-$localHtml = if ($state.current) { Join-Path (Join-Path $VersionsDir $state.current) 'index.html' } else { '' }
-if (-not $localHtml -or -not (Test-Path $localHtml)) {
-  $fallback = Get-ChildItem -Path $VersionsDir -Filter 'index.html' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($fallback) {
-    $localHtml = $fallback.FullName
-  }
-}
-
-# Instant launch on normal startup: open local app right away, then quietly check for updates in background
-if (-not $CheckUpdate -and $localHtml -and (Test-Path $localHtml)) {
-  Launch-AppHtml -HtmlPath $localHtml
-}
-
-$mutexCreated = $false
-$mutex = New-Object System.Threading.Mutex($false, 'Local\XlsxPairCheck_Updater_Mutex', [ref]$mutexCreated)
-$hasLock = $false
-$ui = $null
+# The executable entry is deliberately after these definitions. The isolated
+# acceptance runner executes the exact AST functions without entering this block.
+$root=[IO.Path]::GetFullPath($PSScriptRoot)
+Assert-Folder $root
+$state=Read-State $root
+if($Status){[PSCustomObject]@{updater=$UpdaterVersion;current=$state.current;previous=$state.previous;hold=(Read-Hold $root)}|ConvertTo-Json -Compress;return}
+$bytes=[Text.Encoding]::UTF8.GetBytes($root.ToUpperInvariant())
+$digest=[Security.Cryptography.SHA256]::Create()
+try{$mutexName='Local\XiaoJing-Upgrade-'+([BitConverter]::ToString($digest.ComputeHash($bytes))).Replace('-','')}
+finally{$digest.Dispose()}
+$mutex=[Threading.Mutex]::new($false,$mutexName);$held=$false
 try {
-  $waitMs = if ($CheckUpdate) { 1500 } else { 0 }
-  try {
-    $hasLock = $mutex.WaitOne($waitMs)
-  } catch [System.Threading.AbandonedMutexException] {
-    $hasLock = $true
-  }
-  if (-not $hasLock) {
-    Write-Log "已有检查更新窗口正在运行，本次退出"
-    exit 0
-  }
-
-  $config = Load-UpdaterConfig
-  $timeoutSec = if ($config.timeoutSec) { [int]$config.timeoutSec } else { 6 }
-  $downloadTimeoutSec = if ($config.downloadTimeoutSec) { [int]$config.downloadTimeoutSec } else { 60 }
-
-  $script:WantUpdate = $false
-  $script:Cancelled = $false
-  $script:IsDownloading = $false
-  $script:UseNoProxy = $false
-  $script:DecisionFrame = $null
-
-  $wireDialogEvents = {
-    param($dlg)
-    $dlg.BtnUpdate.Add_Click({
-      $script:WantUpdate = $true
-      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
-    })
-    $closeHandler = {
-      $script:Cancelled = $true
-      if ($script:IsDownloading) {
-        try {
-          $dlg.Status.Text = '正在取消下载…'
-          $dlg.BtnCancel.IsEnabled = $false
-          $dlg.BtnClose.IsEnabled = $false
-        } catch {}
-        return
-      }
-      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
-      $dlg.Window.Close()
+  try{$held=$mutex.WaitOne(3000)}catch [Threading.AbandonedMutexException]{$held=$true}
+  if(-not $held){if($CheckUpdate){Show-Update '已有一个更新窗口，当前文件未改动。'};return}
+  if($Rollback){
+    if(Ask-Update '确认回到已校验上一版？不会删除任何版本，回退后暂停自动提示。' '回退双表核对'){
+      $old=Restore-Previous $root
+      Start-Process -FilePath $old
     }
-    $dlg.BtnCancel.Add_Click($closeHandler)
-    $dlg.BtnClose.Add_Click($closeHandler)
-    $dlg.Window.Add_Closing({
-      if ($script:IsDownloading) {
-        $script:Cancelled = $true
-        $_.Cancel = $true
-        try {
-          $dlg.Status.Text = '正在取消下载…'
-          $dlg.BtnCancel.IsEnabled = $false
-          $dlg.BtnClose.IsEnabled = $false
-        } catch {}
-        return
-      }
-      if (-not $script:WantUpdate) { $script:Cancelled = $true }
-      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
-    })
-    $dlg.Window.Add_Closed({
-      if ($script:DecisionFrame) { $script:DecisionFrame.Continue = $false }
-    })
+    return
   }
-
-  if ($CheckUpdate -or -not $localHtml -or -not (Test-Path $localHtml)) {
-    $ui = Create-UpdateDialog
-    & $wireDialogEvents $ui
-    $ui.VerPill.Text = if ($state.current) { "当前 v$($state.current)" } else { '首次拉取' }
-    $ui.Status.Text = "正在并发检测 $($config.mirrors.Count) 个国内更新源…"
-    $ui.Notes.Text = "当前本地版本：v$($state.current)`n正在对比远程版本清单，请稍候…"
-    $ui.Prog.IsIndeterminate = $true
-    $ui.Window.Show()
-    Pump-Ui
-
-    Write-Log "手动检查更新，当前本地版本: v$($state.current)"
-    $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick {
-      return (-not $script:Cancelled -and $ui.Window.IsVisible)
+  $state=Read-State $root
+  $local=Find-Local $root $state.current
+  if(-not $local -and $state.previous){$local=Find-Local $root $state.previous}
+  if(-not $local){if($CheckUpdate){Show-Update '当前没有可验证的旧版本；请使用独立安装包。本更新器未改动现有文件。'};return}
+  if(-not $CheckUpdate){
+    Start-Process -FilePath $local
+    if(Read-Hold $root){return}
+  }
+  $temp=Join-Path $root ('.stable-pending-'+[Guid]::NewGuid().ToString('N'))
+  [void][IO.Directory]::CreateDirectory($temp)
+  try{
+    $best=$null;$use=$null
+    foreach($origin in $Source){
+      $p=Join-Path $temp ('manifest-'+[Guid]::NewGuid().ToString('N'))
+      try{
+        Read-ChannelAsset $origin $StableManifest $p 65536 18000
+        $m=Read-JsonFile $p;Assert-Manifest $m
+        if(-not $best -or [Version]$m.version -gt [Version]$best.version){$best=$m;$use=$origin}
+        elseif($m.version -ceq $best.version -and $m.sha256 -cne $best.sha256){throw '频道同版内容不一致'}
+      }catch{if($_.Exception.Message -ceq '频道同版内容不一致'){throw}}
     }
-    if ($null -eq $candidates) { exit 0 }
-    if (-not $candidates -or $candidates.Count -eq 0) {
-      Write-Log '系统代理通道未连通，自动切换直连模式重试…'
-      $ui.Status.Text = '系统代理未连通，正在切换直连模式重试…'
-      Pump-Ui
-      $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -NoProxy -OnTick {
-        return (-not $script:Cancelled -and $ui.Window.IsVisible)
-      }
-      if ($null -eq $candidates) { exit 0 }
-      if ($candidates.Count -gt 0) { $script:UseNoProxy = $true }
+    if(-not $best){if($CheckUpdate){Show-Update '没有收到可验证的更新。现有版本可继续使用。'};return}
+    if([Version]$best.version -le [Version]$state.current){if($CheckUpdate){Show-Update ('已经是 v'+$state.current+'。')};return}
+    $mb=[Math]::Round(([long]$best.size)/1MB,1)
+    $notes=([string]$best.notes)
+    if($notes.Length -gt 500){$notes=$notes.Substring(0,500)}
+    if(-not (Ask-Update ("新版本 v"+$best.version+"（"+$mb+" MiB）`n"+$notes+"`n保留现用版本，可离线回退。现在下载？") '双表核对更新')){return}
+    $selected=$null;$payloadClock=[Diagnostics.Stopwatch]::StartNew()
+    foreach($origin in @($use)+@($Source | Where-Object{$_ -cne $use})){
+      $p=Join-Path $temp ('payload-'+[Guid]::NewGuid().ToString('N'))
+      try{
+        Read-ResumablePayload $origin ([string]$best.file) $p ([long]$best.size) ([string]$best.sha256) $payloadClock
+        if((Get-Item -LiteralPath $p).Length -eq [long]$best.size -and (Get-Sha $p) -ceq $best.sha256){$selected=$p;break}
+      }catch{}
     }
-    $ui.Prog.IsIndeterminate = $false
-  } else {
-    Write-Log "启动后台静默检查更新，当前本地版本: v$($state.current)"
-    $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick $null
-    if (-not $candidates -or $candidates.Count -eq 0) {
-      Write-Log '系统代理通道未连通，后台自动切换直连模式重试…'
-      $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -NoProxy -OnTick $null
-      if ($candidates -and $candidates.Count -gt 0) { $script:UseNoProxy = $true }
-    }
-  }
-
-  if (-not $candidates -or $candidates.Count -eq 0) {
-    if ($ui) {
-      $ui.Prog.IsIndeterminate = $false
-      $ui.Prog.Value = 0
-      $ui.VerPill.Text = '离线模式'
-      $ui.Status.Text = "暂时连不上更新服务器（本地 v$($state.current) 可继续使用）"
-      $ui.Notes.Text = '请确认网络连接后重试，或点击「关闭」继续使用当前本地版本。'
-      $ui.BtnCancel.Content = '关闭'
-      Wait-UiDecision { -not $ui.Window.IsVisible -or $script:Cancelled }
-    }
-    exit 0
-  }
-
-  $best = $candidates[0]
-  foreach ($c in $candidates) {
-    if ((Compare-SemVer $c.version $best.version) -gt 0) { $best = $c }
-  }
-  $bestVer = $best.version
-  $bestManifest = $best.manifest
-  $bestTag = if ($bestManifest.tag) { [string]$bestManifest.tag } else { '' }
-  $downloadMirrors = Build-DownloadMirrors -Candidates $candidates -Config $config -BestVer $bestVer -BestTag $bestTag
-
-  if ($ui) {
-    $ui.Status.Text = '正在同步更新组件…'
-    $ui.Prog.IsIndeterminate = $true
-    Pump-Ui
-  }
-  Sync-ConfigAndUpdater -BestManifest $bestManifest -DownloadMirrors $downloadMirrors -BestTag $bestTag `
-    -ConfigRef ([ref]$config) -DownloadTimeoutSec $downloadTimeoutSec -SkipSelf ([bool]$SkipSelfUpdate)
-  if ($ui) { $ui.Prog.IsIndeterminate = $false }
-
-  $needUpdate = [string]::IsNullOrWhiteSpace($state.current) -or ((Compare-SemVer $bestVer $state.current) -gt 0) -or (-not $localHtml) -or (-not (Test-Path $localHtml))
-
-  if (-not $needUpdate) {
-    Write-Log "检查完成：当前已是最新版本 v$($state.current)"
-    if ($ui) {
-      $ui.Prog.IsIndeterminate = $false
-      $ui.Prog.Value = 100
-      $ui.Pct.Text = '已是最新'
-      $ui.VerPill.Text = "v$($state.current)"
-      $ui.Status.Text = "当前已是最新版本 v$($state.current)"
-      $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '当前版本为最新稳定版。' }
-      $ui.Notes.Text = "当前版本：v$($state.current)`n`n版本说明：`n$noteStr"
-      $ui.BtnCancel.Content = '关闭'
-      Wait-UiDecision { -not $ui.Window.IsVisible -or $script:Cancelled }
-    }
-    exit 0
-  }
-
-  if (-not $ui) {
-    Start-Sleep -Milliseconds 800
-    $ui = Create-UpdateDialog
-    & $wireDialogEvents $ui
-    $ui.Window.Show()
-    $ui.Window.Activate() | Out-Null
-    Pump-Ui
-  }
-
-  $ui.Prog.IsIndeterminate = $false
-  $ui.Prog.Value = 0
-  $ui.Pct.Text = ''
-  $expectedHtmlSize = if ($bestManifest.size) { [long]$bestManifest.size } else { 0 }
-  $sizeMb = if ($expectedHtmlSize -gt 0) { [Math]::Round(([double]$expectedHtmlSize) / 1MB, 1) } else { 9.5 }
-  $noteStr = if ($bestManifest.notes) { [string]$bestManifest.notes } else { '性能优化与体验改进' }
-  $ui.VerPill.Text = if ($state.current) { "v$($state.current) -> v$bestVer" } else { "v$bestVer" }
-  $ui.Status.Text = "发现新版本 v$bestVer（约 ${sizeMb} MB）"
-  $ui.Notes.Text = "本次更新内容：`n$noteStr`n`n更新完成后会自动清理老版本；如需继续使用当前版本，可点击「暂不更新」。"
-  $ui.BtnUpdate.Visibility = [System.Windows.Visibility]::Visible
-  $ui.BtnUpdate.IsEnabled = $true
-  $ui.BtnCancel.Content = '暂不更新'
-
-  Wait-UiDecision { -not $ui.Window.IsVisible -or $script:WantUpdate -or $script:Cancelled }
-
-  if ($script:Cancelled -or -not $script:WantUpdate -or -not $ui.Window.IsVisible) {
-    Write-Log "用户选择暂不更新，保留本地 v$($state.current)"
-    exit 0
-  }
-
-  $script:IsDownloading = $true
-  $script:Cancelled = $false
-  $ui.BtnUpdate.IsEnabled = $false
-  $ui.BtnCancel.IsEnabled = $true
-  $ui.BtnCancel.Content = '取消下载'
-  $ui.BtnClose.IsEnabled = $true
-  $ui.Prog.IsIndeterminate = $true
-  $ui.Status.Text = "正在连接国内加速源准备下载 v$bestVer…"
-  $ui.Pct.Text = '连接中…'
-  Pump-Ui
-
-  $relFile = if ($bestManifest.file) { [string]$bestManifest.file } else { 'index.html' }
-  $targetDir = Join-Path $VersionsDir $bestVer
-  $targetHtml = Join-Path $targetDir 'index.html'
-  $statusCb = {
-    param($idx, $totalMirrors, $mirrorUrl)
-    try {
-      $mirrorHost = try { ([Uri]$mirrorUrl).Host } catch { '' }
-      $hostSuffix = if ($mirrorHost) { " · $mirrorHost" } else { '' }
-      $ui.Prog.IsIndeterminate = $true
-      $ui.Status.Text = "正在连接加速源 ($idx/$totalMirrors$hostSuffix)…"
-      $ui.Pct.Text = '连接中…'
-    } catch {}
-  }
-  $progressCb = {
-    param($done, $total, $speedBps)
-    try {
-      if ($ui.Prog.IsIndeterminate) { $ui.Prog.IsIndeterminate = $false }
-      $mb = [Math]::Round($done / 1MB, 1)
-      $speedStr = if ($speedBps -ge 1048576) {
-        "{0:N1} MB/s" -f ($speedBps / 1MB)
-      } elseif ($speedBps -gt 0) {
-        "{0} KB/s" -f [Math]::Max(1, [int]($speedBps / 1024))
-      } else { '' }
-      if ($total -gt 0) {
-        $pct = [Math]::Min(100, [int](($done * 100) / $total))
-        $totalMb = [Math]::Round($total / 1MB, 1)
-        $ui.Prog.Value = $pct
-        $ui.Pct.Text = if ($speedStr) { "$pct% · ${mb}/${totalMb} MB · $speedStr" } else { "$pct% · ${mb}/${totalMb} MB" }
-        $ui.Status.Text = "正在下载新版本 v$bestVer…"
-      } else {
-        $ui.Pct.Text = if ($speedStr) { "${mb} MB · $speedStr" } else { "${mb} MB" }
-        $ui.Status.Text = "正在下载新版本 v$bestVer…"
-      }
-    } catch {}
-  }
-
-  $usedMirror = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile $relFile `
-    -ExpectedSha $bestManifest.sha256 -DestPath $targetHtml -TimeoutSec $downloadTimeoutSec -OnProgress $progressCb `
-    -ExpectedSize $expectedHtmlSize -OnStatus $statusCb -PreferNoProxy:$script:UseNoProxy `
-    -ShouldAbort { return [bool]$script:Cancelled }
-  $script:IsDownloading = $false
-
-  if ($script:Cancelled) {
-    Write-Log "用户取消了下载 v$bestVer，保留本地 v$($state.current)"
-    try { $ui.Window.Close() } catch {}
-    exit 0
-  }
-
-  if (-not $usedMirror) {
-    $ui.Prog.IsIndeterminate = $false
-    $ui.Prog.Value = 0
-    $ui.Pct.Text = '失败'
-    $ui.Status.Text = '下载失败，原版本不受影响，仍可继续使用'
-    $ui.BtnCancel.IsEnabled = $true
-    $ui.BtnClose.IsEnabled = $true
-    $ui.BtnCancel.Content = '关闭'
-    Wait-UiDecision { -not $ui.Window.IsVisible -or $script:Cancelled }
-    exit 1
-  }
-
-  Save-JsonNoBom -Path (Join-Path $targetDir 'manifest.json') -Object $bestManifest
-
-  if ($bestManifest.icon_sha256 -and $bestManifest.icon_file) {
-    $icoPath = Join-Path $AppRoot 'app.ico'
-    $expectedIcoSha = ([string]$bestManifest.icon_sha256).ToLowerInvariant()
-    $curIcoSha = if (Test-Path $icoPath) { (Get-FileHash -Path $icoPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
-    if ($curIcoSha -ne $expectedIcoSha) {
-      $icoUsed = Download-VerifiedAsset -Mirrors $downloadMirrors -Tag $bestTag -RelFile ([string]$bestManifest.icon_file) `
-        -ExpectedSha $expectedIcoSha -DestPath $icoPath -TimeoutSec $downloadTimeoutSec -OnProgress $null
-      if ($icoUsed) {
-        Write-Log "桌面图标已更新 ($icoUsed)"
-        try {
-          $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$($config.appName).lnk"
-          if (Test-Path $shortcutPath) {
-            $wsh = New-Object -ComObject WScript.Shell
-            $sc = $wsh.CreateShortcut($shortcutPath)
-            $sc.IconLocation = "$icoPath,0"
-            $sc.Save()
-          }
-          Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class XpcShell { [DllImport("shell32.dll")] public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction SilentlyContinue
-          [XpcShell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
-        } catch {}
-      }
-    }
-  }
-
-  $oldVer = $state.current
-  $state = [PSCustomObject]@{
-    current = $bestVer
-    previous = ''
-    updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-    source_mirror = $usedMirror
-  }
-  Save-JsonNoBom -Path $CurrentPath -Object $state
-
-  $ui.Status.Text = "正在清理老版本 v$oldVer…"
-  Pump-Ui
-  Get-ChildItem -Path $VersionsDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.Name -ne $bestVer) {
-      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $_.FullName
-      Write-Log "已清理卸载老版本: v$($_.Name)"
-    }
-  }
-
-  Write-Log "更新完成：v$oldVer -> v$bestVer (来源: $usedMirror)"
-  $ui.Prog.Value = 100
-  $ui.Pct.Text = '100%'
-  $ui.Status.Text = "更新完成！老版本已清理，正在打开 v$bestVer…"
-  Pause-UiNonBlocking -Milliseconds 550
-  $ui.Window.Close()
-
-  Launch-AppHtml -HtmlPath $targetHtml
-} finally {
-  if ($ui -and $ui.Window) {
-    try { $ui.Window.Close() } catch {}
-  }
-  if ($hasLock) {
-    try { $mutex.ReleaseMutex() } catch {}
-  }
-  $mutex.Dispose()
-}
+    if(-not $selected){Show-Update '下载失败或校验未通过，保留原版本。';return}
+    $installed=Commit-Payload $root $best $selected
+    Start-Process -FilePath $installed
+  }finally{if([IO.Directory]::Exists($temp)){Remove-Item -LiteralPath $temp -Recurse -Force}}
+}catch{if($CheckUpdate -or $Rollback){Show-Update ('未完成：'+$_.Exception.Message)}}
+finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
