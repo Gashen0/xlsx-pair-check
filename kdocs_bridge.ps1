@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.13.1'
+$BridgeVersion = '2.13.2'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -403,7 +403,26 @@ function Invoke-OcrVlm {
     Authorization = ('Bearer ' + $apiKey)
   }
   if ($Payload.test_only -eq $true) {
-    $resp = Invoke-RestMethod -Uri ($base + '/models') -Headers $headers -Method Get -TimeoutSec 20
+    try {
+      $resp = Invoke-RestMethod -Uri ($base + '/models') -Headers $headers -Method Get -TimeoutSec 20
+    } catch [System.Net.WebException] {
+      $errResp = $_.Exception.Response
+      if ($errResp) {
+        $code = [int]$errResp.StatusCode
+        $detail = ''
+        try {
+          $sr = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+          $detail = $sr.ReadToEnd()
+          $sr.Dispose()
+        } catch {}
+        try { $errResp.Close() } catch {}
+        if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
+        throw ("HTTP ${code}: ${detail}")
+      }
+      throw
+    } catch {
+      throw
+    }
     $cnt = 0
     if ($resp -and $resp.data) { $cnt = @($resp.data).Count }
     return @{
@@ -439,7 +458,26 @@ function Invoke-OcrVlm {
   }
   $bodyJson = $bodyObj | ConvertTo-Json -Depth 10 -Compress
   $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyJson)
-  $res = Invoke-RestMethod -Uri ($base + '/chat/completions') -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 90
+  try {
+    $res = Invoke-RestMethod -Uri ($base + '/chat/completions') -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 90
+  } catch [System.Net.WebException] {
+    $errResp = $_.Exception.Response
+    if ($errResp) {
+      $code = [int]$errResp.StatusCode
+      $detail = ''
+      try {
+        $sr = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $detail = $sr.ReadToEnd()
+        $sr.Dispose()
+      } catch {}
+      try { $errResp.Close() } catch {}
+      if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
+      throw ("HTTP ${code}: ${detail}")
+    }
+    throw
+  } catch {
+    throw
+  }
   $content = $res.choices[0].message.content
   if ($content -is [System.Array]) {
     $content = (($content | ForEach-Object { [string]$_.text }) -join '')

@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.6.0'
+$LocalUpdaterVersion = '2.10.4'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -267,7 +267,10 @@ function Resolve-AssetUrl {
 function Wait-UiTask {
   param([System.Threading.Tasks.Task]$Task, [int]$TimeoutMs, [scriptblock]$ShouldAbort)
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread)
+  $disp = $null
+  if ([System.Type]::GetType('System.Windows.Threading.Dispatcher, WindowsBase')) {
+    try { $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread) } catch { $disp = $null }
+  }
   if ($disp) {
     $frame = New-Object System.Windows.Threading.DispatcherFrame
     $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
@@ -319,7 +322,10 @@ function Wait-UiDecision {
 
 function Pause-UiNonBlocking {
   param([int]$Milliseconds)
-  $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread)
+  $disp = $null
+  if ([System.Type]::GetType('System.Windows.Threading.Dispatcher, WindowsBase')) {
+    try { $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread) } catch { $disp = $null }
+  }
   if (-not $disp) { Start-Sleep -Milliseconds $Milliseconds; return }
   $frame = New-Object System.Windows.Threading.DispatcherFrame
   $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
@@ -471,7 +477,10 @@ function Check-MirrorsParallel {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $limitMs = ($TimeoutSec * 1000) + 600
   $aborted = $false
-  $disp = if ($OnTick) { [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread) } else { $null }
+  $disp = $null
+  if ($OnTick -and [System.Type]::GetType('System.Windows.Threading.Dispatcher, WindowsBase')) {
+    try { $disp = [System.Windows.Threading.Dispatcher]::FromThread([System.Threading.Thread]::CurrentThread) } catch { $disp = $null }
+  }
   if ($disp) {
     $frame = New-Object System.Windows.Threading.DispatcherFrame
     $timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Background, $disp)
@@ -588,14 +597,17 @@ function Sync-ConfigAndUpdater {
   }
 
   if (-not $SkipSelf -and $BestManifest.updater_version -and $BestManifest.updater_sha256) {
-    if ((Compare-SemVer ([string]$BestManifest.updater_version) $LocalUpdaterVersion) -gt 0) {
+    $expUpdSha = ([string]$BestManifest.updater_sha256).ToLowerInvariant()
+    $curUpdSha = if (Test-Path $SelfPath) { (Get-FileHash -Path $SelfPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+    if (($curUpdSha -ne $expUpdSha) -and ((Compare-SemVer ([string]$BestManifest.updater_version) $LocalUpdaterVersion) -gt 0)) {
       $updFile = if ($BestManifest.updater_file) { [string]$BestManifest.updater_file } else { 'updater.ps1' }
       $tmpUpd = Join-Path $AppRoot 'updater.ps1.new'
       $updUsed = Download-VerifiedAsset -Mirrors $DownloadMirrors -Tag $BestTag -RelFile $updFile `
-        -ExpectedSha $BestManifest.updater_sha256 -DestPath $tmpUpd -TimeoutSec $DownloadTimeoutSec -OnProgress $null
+        -ExpectedSha $expUpdSha -DestPath $tmpUpd -TimeoutSec $DownloadTimeoutSec -OnProgress $null
       if ($updUsed -and (Test-Path $tmpUpd)) {
-        Copy-Item -Force $SelfPath (Join-Path $AppRoot 'updater.ps1.bak')
         Move-Item -Force $tmpUpd $SelfPath
+        $bakPath = Join-Path $AppRoot 'updater.ps1.bak'
+        if (Test-Path $bakPath) { Remove-Item -Force -ErrorAction SilentlyContinue $bakPath }
         Write-Log "更新器已自动升级到 v$($BestManifest.updater_version)"
       }
     }
@@ -977,6 +989,7 @@ try {
     $ui.Status.Text = "正在并发检测 $($config.mirrors.Count) 个国内更新源…"
     $ui.Notes.Text = "当前本地版本：v$($state.current)`n正在对比远程版本清单，请稍候…"
     $ui.Prog.IsIndeterminate = $true
+    $ui.Pct.Text = '检测中…'
     $ui.Window.Show()
     Pump-Ui
 
@@ -988,6 +1001,7 @@ try {
     if (-not $candidates -or $candidates.Count -eq 0) {
       Write-Log '系统代理通道未连通，自动切换直连模式重试…'
       $ui.Status.Text = '系统代理未连通，正在切换直连模式重试…'
+      $ui.Pct.Text = '重试中…'
       Pump-Ui
       $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -NoProxy -OnTick {
         return (-not $script:Cancelled -and $ui.Window.IsVisible)
@@ -996,6 +1010,7 @@ try {
       if ($candidates.Count -gt 0) { $script:UseNoProxy = $true }
     }
     $ui.Prog.IsIndeterminate = $false
+    $ui.Pct.Text = ''
   } else {
     Write-Log "启动后台静默检查更新，当前本地版本: v$($state.current)"
     $candidates = Check-MirrorsParallel -Config $config -TimeoutSec $timeoutSec -OnTick $null
@@ -1106,6 +1121,7 @@ try {
       $ui.Prog.IsIndeterminate = $true
       $ui.Status.Text = "正在连接加速源 ($idx/$totalMirrors$hostSuffix)…"
       $ui.Pct.Text = '连接中…'
+      Pump-Ui
     } catch {}
   }
   $progressCb = {
@@ -1128,6 +1144,7 @@ try {
         $ui.Pct.Text = if ($speedStr) { "${mb} MB · $speedStr" } else { "${mb} MB" }
         $ui.Status.Text = "正在下载新版本 v$bestVer…"
       }
+      Pump-Ui
     } catch {}
   }
 

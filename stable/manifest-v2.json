@@ -1,11 +1,11 @@
 {
   "schema": 2,
   "channel": "stable-wasm",
-  "version": "2.13.1",
-  "tag": "v2.13.1",
-  "file": "stable/v2.13.1/index.html",
-  "size": 9855743,
-  "sha256": "d0d49a9d9147b7bbc28ad346096216002e06c015bd8c9a4bb959d35deadcbb12",
+  "version": "2.13.2",
+  "tag": "v2.13.2",
+  "file": "stable/v2.13.2/index.html",
+  "size": 9855925,
+  "sha256": "61c02b8231534082ba9d233a3253110888730ea4946ae15aabd2d9221fc63230",
   "min_updater_version": "2.10.4",
-  "notes": "v2.13.1：RapidOCR 高精度离线包下载升级为后台流式下载，实时显示 MB / 百分比 / 下载速度进度条并支持一键取消；离线包独立存放在 ocr/ 目录，升级软件永久复用无需重下"
+  "notes": "v2.13.2：修复静默更新 Dispatcher 报错与重复自更新、增强检查更新/下载进度条实时重绘、补齐 Windows AI 视觉接口报错详情、优化模式切换与卸载清理"
 }
