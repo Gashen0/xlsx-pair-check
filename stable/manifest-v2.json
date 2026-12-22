@@ -1,19 +1,11 @@
 {
   "schema": 2,
   "channel": "stable-wasm",
-  "version": "2.12.2",
-  "tag": "v2.12.2",
-  "file": "stable/v2.12.2/index.html",
-  "size": 57577176,
-  "sha256": "b56dc83ee8be11de7e7c03b3ad8c407370dd6d3675bce400fa3b2d01841a2df3",
+  "version": "2.13.0",
+  "tag": "v2.13.0",
+  "file": "stable/v2.13.0/index.html",
+  "size": 9850588,
+  "sha256": "ab982945a744ae40a84f49ecd57d6a005a54097db4aa5e2c69049190b5824ab4",
   "min_updater_version": "2.10.4",
-  "notes": "新增「截图出表」：OCR 在浏览器本机执行，对照原图核对后再导表；保留双表核对、恢复及原在线表连接。",
-  "base_sha256": "484a886b71e71cfe0a1d0a370b411085c0b2d7ff2b2f737c78ff24a443e5a980",
-  "legacy_helpers_unchanged": {
-    "updater.ps1": "eafe47afb8fc9a6101b1993d4347c19d1923f2f89fb339d05d808bcc178ac30c",
-    "kdocs_bridge.ps1": "95ba3175b36a415e6a43c08e4b7d6ef6d1d734bc86cca3620aed7874331cea66",
-    "config.json": "f5482c3425b66d79153b006697b7efed95f41f58125a46acbad390d3854b27cd",
-    "launch.vbs": "efab00feff4ecde7cdc9622bed3ead705f27f21482eec37c6ad25b83bad14a5f",
-    "app.ico": "32516f759609313079d6798902736ea26a8163e1535e3b13b289d184e859173f"
-  }
+  "notes": "v2.13.0：截图出表新增通用「AI 视觉接口」直连模式（零硬编码，全部留空自由填写）；全新重做「连接云端表」弹窗——加宽至双列卡片网格、新增实时搜索框与「全部 / 共享协作 / 我的文档」筛选药丸、默认折叠低频本机窗口列表"
 }
