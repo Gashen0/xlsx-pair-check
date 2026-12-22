@@ -1,11 +1,21 @@
 {
-  "version": "2.11.0",
-  "released_at": "2026-12-19",
-  "notes": "v2.11.0：人工核对体验全面升级——冲突类型彩色标签直显、地址/姓名差异标红且自动露出关键楼栋室号、一键「待核对」筛选药丸+实时搜索框、「✓ 标黄 / ✕ 排除」清零流与撤销、点一侧详情左右联动展开、键盘 J/K/Enter/X/Space 极速审核",
+  "version": "2.12.0",
+  "tag": "v2.12.0",
+  "released_at": "2026-12-22",
+  "notes": "v2.12.0：新增「截图出表」离线工作台——重构解析引擎彻底解决收件人/电话/地址漏填与物流串行（支持打码号、86前缀、虚拟分机号、短地址与淘宝/京东/拼多多多版式）；新增文字报单粘贴解析、8列报单简表/17列完整台账切换、19位订单号防科学计数法导出及一键送入工作表 A/B 核对；Windows 桥接内置原生离线 OCR 与 RapidOCR-json 可选高精度包",
   "file": "index.html",
-  "size": 9778901,
-  "sha256": "484a886b71e71cfe0a1d0a370b411085c0b2d7ff2b2f737c78ff24a443e5a980",
+  "size": 9822564,
+  "sha256": "434e0751e39bccf46547646c79c37526d73746f4ad7d35a9903773d3ae01e9a2",
+  "updater_version": "2.10.3",
   "updater_file": "updater.ps1",
-  "updater_version": "2.10.5",
-  "updater_sha256": "90cb44e7696c541d60ce9412f8ec382adbed68cc5b2885df93484bef3629e0f0"
+  "updater_sha256": "eafe47afb8fc9a6101b1993d4347c19d1923f2f89fb339d05d808bcc178ac30c",
+  "bridge_file": "kdocs_bridge.ps1",
+  "bridge_sha256": "8c8d6c898a8cdcb6c64c8453e275b1042605466b019eff3f4d76ae87948147c8",
+  "launcher_file": "launch.vbs",
+  "launcher_sha256": "efab00feff4ecde7cdc9622bed3ead705f27f21482eec37c6ad25b83bad14a5f",
+  "config_version": "2.2.0",
+  "config_file": "config.json",
+  "config_sha256": "f5482c3425b66d79153b006697b7efed95f41f58125a46acbad390d3854b27cd",
+  "icon_file": "app.ico",
+  "icon_sha256": "32516f759609313079d6798902736ea26a8163e1535e3b13b289d184e859173f"
 }

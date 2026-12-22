@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.10.1'
+$BridgeVersion = '2.12.0'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -340,7 +340,345 @@ try {
     exit 0
   }
 
-  function Send-JsonResponse {
+  function Get-OcrDir {
+  return Join-Path $env:LOCALAPPDATA 'XlsxPairCheck\ocr'
+}
+
+function Get-RapidOcrExePath {
+  $dir = Get-OcrDir
+  $direct = Join-Path $dir 'RapidOCR-json.exe'
+  if (Test-Path $direct) { return $direct }
+  if (Test-Path $dir) {
+    $found = Get-ChildItem -Path $dir -Recurse -Filter 'RapidOCR-json.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.FullName }
+  }
+  return ''
+}
+
+function Test-WinOcrAvailable {
+  try {
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    foreach ($lg in $langs) {
+      if ($lg.LanguageTag -like 'zh*') { return $true }
+    }
+    $fallback = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    return ($null -ne $fallback)
+  } catch {
+    return $false
+  }
+}
+
+function Get-OcrStatus {
+  $rapidExe = Get-RapidOcrExePath
+  $rapidReady = ($rapidExe -ne '' -and (Test-Path $rapidExe))
+  $winReady = Test-WinOcrAvailable
+  $active = if ($rapidReady) { 'rapidocr' } elseif ($winReady) { 'win_ocr' } else { 'none' }
+  return @{
+    ok = $true
+    rapidocr_installed = $rapidReady
+    rapidocr_path = $rapidExe
+    win_ocr_available = $winReady
+    active_engine = $active
+    ocr_dir = (Get-OcrDir)
+  }
+}
+
+function Invoke-RapidOcrFile {
+  param([string]$ImagePath, [string]$ExePath)
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $ExePath
+  $psi.WorkingDirectory = (Split-Path -Parent $ExePath)
+  $psi.Arguments = '--image_path="' + $ImagePath + '" --ensureAscii=0'
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  if (-not $proc.WaitForExit(30000)) {
+    try { $proc.Kill() } catch {}
+    throw 'RapidOCR 识别超时（超过30秒）'
+  }
+  $stdout = $proc.StandardOutput.ReadToEnd()
+  $stderr = $proc.StandardError.ReadToEnd()
+  if ([string]::IsNullOrWhiteSpace($stdout)) {
+    throw ('RapidOCR 未返回输出: ' + $stderr)
+  }
+  $jsonLine = $null
+  foreach ($ln in ($stdout -split "`r?`n")) {
+    $t = $ln.Trim()
+    if ($t.StartsWith('{') -and $t.Contains('"code"')) {
+      $jsonLine = $t
+    }
+  }
+  if (-not $jsonLine) {
+    throw ('RapidOCR 返回格式异常: ' + $stdout.Substring(0, [Math]::Min(200, $stdout.Length)))
+  }
+  $parsed = $jsonLine | ConvertFrom-Json
+  if ($parsed.code -eq 101) {
+    return @()
+  }
+  if ($parsed.code -ne 100) {
+    throw ('RapidOCR 识别失败 code=' + $parsed.code + ' ' + [string]$parsed.data)
+  }
+  $lines = @()
+  foreach ($item in $parsed.data) {
+    $box = $item.box
+    $xs = @([double]$box[0][0], [double]$box[1][0], [double]$box[2][0], [double]$box[3][0])
+    $ys = @([double]$box[0][1], [double]$box[1][1], [double]$box[2][1], [double]$box[3][1])
+    $minX = ($xs | Measure-Object -Minimum).Minimum
+    $maxX = ($xs | Measure-Object -Maximum).Maximum
+    $minY = ($ys | Measure-Object -Minimum).Minimum
+    $maxY = ($ys | Measure-Object -Maximum).Maximum
+    $lines += @{
+      text = [string]$item.text
+      conf = [Math]::Round([double]$item.score, 4)
+      x = [Math]::Round($minX, 1)
+      y = [Math]::Round($minY, 1)
+      w = [Math]::Round(($maxX - $minX), 1)
+      h = [Math]::Round(($maxY - $minY), 1)
+    }
+  }
+  return $lines
+}
+
+function Await-WinRtTask {
+  param($WinRtTask, [Type]$ResultType)
+  $asTaskMethod = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
+  } | Select-Object -First 1).MakeGenericMethod($ResultType)
+  $netTask = $asTaskMethod.Invoke($null, @($WinRtTask))
+  $netTask.Wait() | Out-Null
+  return $netTask.Result
+}
+
+function Invoke-WinMediaOcrFile {
+  param([string]$ImagePath)
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  Add-Type -AssemblyName System.Drawing
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+
+  $engine = $null
+  foreach ($tag in @('zh-Hans-CN', 'zh-Hans', 'zh-CN')) {
+    try {
+      $lang = [Windows.Globalization.Language]::new($tag)
+      $cand = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+      if ($null -ne $cand) { $engine = $cand; break }
+    } catch {}
+  }
+  if ($null -eq $engine) {
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  }
+  if ($null -eq $engine) {
+    throw '系统未安装 Windows 中文 OCR 语言包。可点击上方「一键下载 RapidOCR 高精度包」或在 Windows 设置→时间和语言→语言中添加中文光学字符识别。'
+  }
+
+  $srcImg = $null
+  $scaledPath = $null
+  $scale = 1.0
+  $origW = 0
+  $origH = 0
+  try {
+    $srcImg = [System.Drawing.Image]::FromFile($ImagePath)
+    $origW = $srcImg.Width
+    $origH = $srcImg.Height
+    $targetPath = $ImagePath
+    if ($origW -gt 0 -and $origW -lt 1000) {
+      $scale = [Math]::Min(2.0, 1400.0 / [double]$origW)
+      $nw = [int][Math]::Round($origW * $scale)
+      $nh = [int][Math]::Round($origH * $scale)
+      $bmp = New-Object System.Drawing.Bitmap($nw, $nh)
+      $g = [System.Drawing.Graphics]::FromImage($bmp)
+      try {
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $g.DrawImage($srcImg, 0, 0, $nw, $nh)
+      } finally {
+        $g.Dispose()
+      }
+      $scaledPath = $ImagePath + '.scaled.png'
+      $bmp.Save($scaledPath, [System.Drawing.Imaging.ImageFormat]::Png)
+      $bmp.Dispose()
+      $targetPath = $scaledPath
+    }
+    $srcImg.Dispose()
+    $srcImg = $null
+
+    $storageFile = Await-WinRtTask ([Windows.Storage.StorageFile]::GetFileFromPathAsync($targetPath)) ([Windows.Storage.StorageFile])
+    $stream = Await-WinRtTask ($storageFile.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    try {
+      $decoder = Await-WinRtTask ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+      $softBmp = Await-WinRtTask ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+      $ocrRes = Await-WinRtTask ($engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+    } finally {
+      $stream.Dispose()
+    }
+
+    $lines = @()
+    foreach ($ln in $ocrRes.Lines) {
+      $minX = [double]::MaxValue
+      $minY = [double]::MaxValue
+      $maxX = 0.0
+      $maxY = 0.0
+      foreach ($wd in $ln.Words) {
+        $br = $wd.BoundingRect
+        if ($br.X -lt $minX) { $minX = $br.X }
+        if ($br.Y -lt $minY) { $minY = $br.Y }
+        if (($br.X + $br.Width) -gt $maxX) { $maxX = ($br.X + $br.Width) }
+        if (($br.Y + $br.Height) -gt $maxY) { $maxY = ($br.Y + $br.Height) }
+      }
+      if ($minX -eq [double]::MaxValue) { continue }
+      $txt = [string]$ln.Text
+      # Remove spaces injected between adjacent CJK characters by Windows.Media.Ocr
+      $txt = [regex]::Replace($txt, '(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', '')
+      $txt = [regex]::Replace($txt, '(?<=[\u4e00-\u9fff])\s+(?=[：:，,。！？、）)])', '')
+      $txt = [regex]::Replace($txt, '(?<=[（(：:])\s+(?=[\u4e00-\u9fff])', '')
+      $txt = $txt.Trim()
+      if ($txt -eq '') { continue }
+      $lines += @{
+        text = $txt
+        conf = 0.9
+        x = [Math]::Round($minX / $scale, 1)
+        y = [Math]::Round($minY / $scale, 1)
+        w = [Math]::Round(($maxX - $minX) / $scale, 1)
+        h = [Math]::Round(($maxY - $minY) / $scale, 1)
+      }
+    }
+    return @{
+      width = $origW
+      height = $origH
+      lines = $lines
+    }
+  } finally {
+    if ($null -ne $srcImg) { try { $srcImg.Dispose() } catch {} }
+    if ($scaledPath -and (Test-Path $scaledPath)) { try { Remove-Item -LiteralPath $scaledPath -Force } catch {} }
+  }
+}
+
+function Invoke-OcrRecognize {
+  param($Payload)
+  $b64 = [string]$Payload.image_base64
+  if ([string]::IsNullOrWhiteSpace($b64)) {
+    throw '缺少图片数据 (image_base64)'
+  }
+  $commaIdx = $b64.IndexOf(',')
+  if ($commaIdx -ge 0 -and $b64.StartsWith('data:')) {
+    $b64 = $b64.Substring($commaIdx + 1)
+  }
+  $bytes = [Convert]::FromBase64String($b64)
+  $ext = '.png'
+  $fn = [string]$Payload.filename
+  if ($fn) {
+    $candExt = [System.IO.Path]::GetExtension($fn).ToLowerInvariant()
+    if ($candExt -in @('.png', '.jpg', '.jpeg', '.webp', '.bmp')) { $ext = $candExt }
+  }
+  $tmpDir = Join-Path $env:TEMP 'XlsxPairCheckOcr'
+  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+  $tmpFile = Join-Path $tmpDir (([guid]::NewGuid().ToString('N')) + $ext)
+  try {
+    [System.IO.File]::WriteAllBytes($tmpFile, $bytes)
+    $rapidExe = Get-RapidOcrExePath
+    $usedEngine = 'win_ocr'
+    $width = 0
+    $height = 0
+    $lines = @()
+    if ($rapidExe -and (Test-Path $rapidExe)) {
+      try {
+        $usedEngine = 'rapidocr'
+        $lines = Invoke-RapidOcrFile -ImagePath $tmpFile -ExePath $rapidExe
+      } catch {
+        Write-BridgeLog "RapidOCR failed, falling back to win_ocr: $($_.Exception.Message)"
+        $usedEngine = 'win_ocr'
+        $wres = Invoke-WinMediaOcrFile -ImagePath $tmpFile
+        $width = $wres.width
+        $height = $wres.height
+        $lines = $wres.lines
+      }
+    } else {
+      $wres = Invoke-WinMediaOcrFile -ImagePath $tmpFile
+      $width = $wres.width
+      $height = $wres.height
+      $lines = $wres.lines
+    }
+    return @{
+      ok = $true
+      engine = $usedEngine
+      width = $width
+      height = $height
+      lines = $lines
+    }
+  } finally {
+    if (Test-Path $tmpFile) { try { Remove-Item -LiteralPath $tmpFile -Force } catch {} }
+  }
+}
+
+function Install-RapidOcrPackage {
+  $ocrDir = Get-OcrDir
+  New-Item -ItemType Directory -Force -Path $ocrDir | Out-Null
+  $existing = Get-RapidOcrExePath
+  if ($existing -and (Test-Path $existing)) {
+    return @{ ok = $true; already_installed = $true; path = $existing; message = 'RapidOCR 高精度离线包已就绪' }
+  }
+  $tarCmd = Get-Command 'tar.exe' -ErrorAction SilentlyContinue
+  $sevenZip = @(
+    'C:\Program Files\7-Zip\7z.exe',
+    'C:\Program Files (x86)\7-Zip\7z.exe'
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $sevenZip -and -not $tarCmd) {
+    return @{
+      ok = $false
+      error = '当前系统缺少 7z 解压工具（Win10 可继续直接使用内置 Windows 离线 OCR）。'
+    }
+  }
+  $rawUrl = 'https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z'
+  $urls = @(
+    ('https://gh-proxy.org/' + $rawUrl),
+    ('https://ghfast.top/' + $rawUrl),
+    $rawUrl
+  )
+  $archive = Join-Path $ocrDir 'RapidOCR-json_v0.2.0.7z'
+  $downloaded = $false
+  $lastErr = ''
+  foreach ($u in $urls) {
+    try {
+      Invoke-WebRequest -Uri $u -OutFile $archive -TimeoutSec 90 -UseBasicParsing -UserAgent 'Mozilla/5.0'
+      if ((Test-Path $archive) -and ((Get-Item $archive).Length -gt 10000000)) {
+        $downloaded = $true
+        break
+      }
+    } catch {
+      $lastErr = $_.Exception.Message
+    }
+  }
+  if (-not $downloaded) {
+    return @{ ok = $false; error = ('RapidOCR 离线包下载失败，可继续使用 Windows 离线 OCR。原因: ' + $lastErr) }
+  }
+  $extracted = $false
+  if ($sevenZip) {
+    $p = Start-Process -FilePath $sevenZip -ArgumentList @('x', ('"' + $archive + '"'), ('-o"' + $ocrDir + '"'), '-y') -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -eq 0 -and (Get-RapidOcrExePath)) { $extracted = $true }
+  }
+  if (-not $extracted -and $tarCmd) {
+    $p = Start-Process -FilePath $tarCmd.Source -ArgumentList @('-xf', ('"' + $archive + '"'), '-C', ('"' + $ocrDir + '"')) -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -eq 0 -and (Get-RapidOcrExePath)) { $extracted = $true }
+  }
+  try { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue } catch {}
+  $finalExe = Get-RapidOcrExePath
+  if (-not $extracted -or -not $finalExe) {
+    return @{
+      ok = $false
+      error = '当前系统无法解压 .7z 文件，可先安装 7-Zip 后重试，或直接使用已就绪的 Windows 离线 OCR。'
+    }
+  }
+  return @{ ok = $true; path = $finalExe; message = 'RapidOCR 高精度离线包安装完成' }
+}
+
+function Send-JsonResponse {
     param($Resp, [int]$StatusCode, $Object)
     $Resp.StatusCode = $StatusCode
     $Resp.ContentType = 'application/json; charset=utf-8'
@@ -1561,8 +1899,13 @@ try {
           Send-JsonResponse -Resp $resp -StatusCode 200 -Object @{
             ok = $true
             version = $BridgeVersion
-            capabilities = @('kdocs', 'office', 'kdocs_auto', 'kdocs_cli')
+            capabilities = @('kdocs', 'office', 'kdocs_auto', 'kdocs_cli', 'ocr')
           }
+          continue
+        }
+
+        if ($method -eq 'GET' -and $path -eq '/ocr/status') {
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-OcrStatus)
           continue
         }
 
@@ -1633,6 +1976,14 @@ try {
           }
           if ($path -eq '/kdocs-cli/highlight') {
             Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-KdocsCliHighlight -Payload $payload)
+            continue
+          }
+          if ($path -eq '/ocr/recognize') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OcrRecognize -Payload $payload)
+            continue
+          }
+          if ($path -eq '/ocr/install-rapidocr') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Install-RapidOcrPackage)
             continue
           }
         }
