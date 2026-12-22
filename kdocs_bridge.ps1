@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.12.0'
+$BridgeVersion = '2.13.0'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -380,7 +380,75 @@ function Get-OcrStatus {
     rapidocr_path = $rapidExe
     win_ocr_available = $winReady
     active_engine = $active
+    vlm_supported = $true
     ocr_dir = (Get-OcrDir)
+  }
+}
+
+function Invoke-OcrVlm {
+  param($Payload)
+  $baseUrl = [string]$Payload.base_url
+  if ([string]::IsNullOrWhiteSpace($baseUrl)) {
+    throw '请先填写 Base URL'
+  }
+  $base = $baseUrl.Trim().TrimEnd('/')
+  if ($base.EndsWith('/chat/completions')) {
+    $base = $base.Substring(0, $base.Length - '/chat/completions'.Length).TrimEnd('/')
+  }
+  $apiKey = ([string]$Payload.api_key).Trim()
+  if ([string]::IsNullOrWhiteSpace($apiKey)) {
+    throw '请先填写 API Key'
+  }
+  $headers = @{
+    Authorization = ('Bearer ' + $apiKey)
+  }
+  if ($Payload.test_only -eq $true) {
+    $resp = Invoke-RestMethod -Uri ($base + '/models') -Headers $headers -Method Get -TimeoutSec 20
+    $cnt = 0
+    if ($resp -and $resp.data) { $cnt = @($resp.data).Count }
+    return @{
+      ok = $true
+      model_count = $cnt
+      message = ('接口连通成功（检测到 ' + $cnt + ' 个模型）')
+    }
+  }
+  $model = ([string]$Payload.model).Trim()
+  if ([string]::IsNullOrWhiteSpace($model)) {
+    throw '请先填写模型名称'
+  }
+  $img = ([string]$Payload.image_base64).Trim()
+  if ([string]::IsNullOrWhiteSpace($img)) {
+    throw '缺少图片数据'
+  }
+  if (-not $img.StartsWith('data:')) {
+    $img = 'data:image/jpeg;base64,' + $img
+  }
+  $prompt = [string]$Payload.prompt
+  $bodyObj = @{
+    model = $model
+    temperature = 0
+    messages = @(
+      @{
+        role = 'user'
+        content = @(
+          @{ type = 'image_url'; image_url = @{ url = $img } },
+          @{ type = 'text'; text = $prompt }
+        )
+      }
+    )
+  }
+  $bodyJson = $bodyObj | ConvertTo-Json -Depth 10 -Compress
+  $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyJson)
+  $res = Invoke-RestMethod -Uri ($base + '/chat/completions') -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 90
+  $content = $res.choices[0].message.content
+  if ($content -is [System.Array]) {
+    $content = (($content | ForEach-Object { [string]$_.text }) -join '')
+  }
+  return @{
+    ok = $true
+    content = [string]$content
+    usage = $res.usage
+    model = if ($res.model) { [string]$res.model } else { $model }
   }
 }
 
@@ -1980,6 +2048,10 @@ function Send-JsonResponse {
           }
           if ($path -eq '/ocr/recognize') {
             Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OcrRecognize -Payload $payload)
+            continue
+          }
+          if ($path -eq '/ocr/vlm') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OcrVlm -Payload $payload)
             continue
           }
           if ($path -eq '/ocr/install-rapidocr') {
