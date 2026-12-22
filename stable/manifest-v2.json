@@ -1,11 +1,11 @@
 {
   "schema": 2,
   "channel": "stable-wasm",
-  "version": "2.13.2",
-  "tag": "v2.13.2",
-  "file": "stable/v2.13.2/index.html",
-  "size": 9855925,
-  "sha256": "61c02b8231534082ba9d233a3253110888730ea4946ae15aabd2d9221fc63230",
+  "version": "2.13.3",
+  "tag": "v2.13.3",
+  "file": "stable/v2.13.3/index.html",
+  "size": 9872044,
+  "sha256": "0fd64116bc5b67fe73e3b5b6edf7a4a2e8042ab1e178cabb79500d4860e8b91b",
   "min_updater_version": "2.10.4",
-  "notes": "v2.13.2：修复静默更新 Dispatcher 报错与重复自更新、增强检查更新/下载进度条实时重绘、补齐 Windows AI 视觉接口报错详情、优化模式切换与卸载清理"
+  "notes": "v2.13.3：新增独立放大核对工作台（侧边操控栏、独立悬浮窗拖拽调大小、收起侧栏、表格单独缩放）；更新完成后自动关闭旧版窗口确保唯一窗口；修复切换截图出表返回核对页异常及 4幢1-504 地址误报栋不同"
 }

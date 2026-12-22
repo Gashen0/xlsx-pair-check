@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$LocalUpdaterVersion = '2.10.4'
+$LocalUpdaterVersion = '2.10.5'
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
@@ -209,6 +209,59 @@ function Ensure-KdocsBridge {
     Write-Log '已触发金山云端本地桥接服务后台启动'
   } catch {
     Write-Log "启动金山云端桥接失败: $($_.Exception.Message)"
+  }
+}
+
+function Close-OldAppWindows {
+  try {
+    if (-not ('XpcWinCloser' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+public class XpcWinCloser {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+  public static int CloseByTitlePrefix(string titlePrefix, string titleContains) {
+    int closed = 0;
+    EnumWindows((hWnd, lParam) => {
+      try {
+        if (!IsWindowVisible(hWnd)) return true;
+        var sb = new StringBuilder(256);
+        int len = GetWindowText(hWnd, sb, sb.Capacity);
+        if (len <= 0) return true;
+        string title = sb.ToString();
+        bool match = (!string.IsNullOrEmpty(titlePrefix) && title.StartsWith(titlePrefix, StringComparison.Ordinal))
+                  || (!string.IsNullOrEmpty(titleContains) && title.Contains(titleContains));
+        if (!match) return true;
+        uint pid = 0;
+        GetWindowThreadProcessId(hWnd, out pid);
+        if (pid == 0) return true;
+        string pname = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant();
+        if (pname == "msedge" || pname == "chrome" || pname == "brave") {
+          if (PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero)) closed++;
+        }
+      } catch {}
+      return true;
+    }, IntPtr.Zero);
+    return closed;
+  }
+}
+'@ -ErrorAction Stop
+    }
+    $closed = [XpcWinCloser]::CloseByTitlePrefix('双表核对', '双表核对 · v')
+    if ($closed -gt 0) {
+      Write-Log "已自动关闭 $closed 个旧版本应用窗口"
+      Start-Sleep -Milliseconds 250
+    }
+  } catch {
+    Write-Log "关闭旧版本窗口时跳过: $($_.Exception.Message)"
   }
 }
 
@@ -1247,6 +1300,7 @@ try {
   Pause-UiNonBlocking -Milliseconds 550
   $ui.Window.Close()
 
+  Close-OldAppWindows
   Launch-AppHtml -HtmlPath $targetHtml
 } finally {
   if ($ui -and $ui.Window) {
