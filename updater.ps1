@@ -1184,13 +1184,15 @@ try {
   $oldVer = $state.current
   $state = [PSCustomObject]@{
     current = $bestVer
+    version = $bestVer
     previous = ''
+    hold_update = $false
     updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     source_mirror = $usedMirror
   }
   Save-JsonNoBom -Path $CurrentPath -Object $state
 
-  $ui.Status.Text = "正在清理老版本 v$oldVer…"
+  $ui.Status.Text = "正在强制清理老版本 v$oldVer（仅保留唯一最新版本）…"
   Pump-Ui
   Get-ChildItem -Path $VersionsDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Name -ne $bestVer) {
@@ -1198,6 +1200,28 @@ try {
       Write-Log "已清理卸载老版本: v$($_.Name)"
     }
   }
+  foreach ($legacy in @('Open-XiaoJing.vbs', 'updater.ps1.bak', 'shortcut-last-launch.txt', 'backups')) {
+    $lp = Join-Path $AppRoot $legacy
+    if (Test-Path $lp) {
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $lp
+      Write-Log "已清理旧版残留: $legacy"
+    }
+  }
+  try {
+    $vbsPath = Join-Path $AppRoot 'launch.vbs'
+    $icoFile = Join-Path $AppRoot 'app.ico'
+    $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$($config.appName).lnk"
+    if (Test-Path $vbsPath) {
+      $wsh = New-Object -ComObject WScript.Shell
+      $sc = $wsh.CreateShortcut($shortcutPath)
+      $sc.TargetPath = "$env:WINDIR\System32\wscript.exe"
+      $sc.Arguments = "`"$vbsPath`""
+      $sc.WorkingDirectory = $AppRoot
+      if (Test-Path $icoFile) { $sc.IconLocation = "$icoFile,0" }
+      $sc.Save()
+      Write-Log "已校验桌面快捷方式指向 launch.vbs"
+    }
+  } catch {}
 
   Write-Log "更新完成：v$oldVer -> v$bestVer (来源: $usedMirror)"
   $ui.Prog.Value = 100
