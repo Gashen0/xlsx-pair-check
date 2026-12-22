@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.13.0'
+$BridgeVersion = '2.13.1'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -696,65 +696,260 @@ function Invoke-OcrRecognize {
   }
 }
 
+function Get-OcrProgressPath {
+  return Join-Path (Get-OcrDir) 'install_progress.json'
+}
+
+function Write-OcrProgress {
+  param($Obj)
+  try {
+    $dir = Get-OcrDir
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $p = Get-OcrProgressPath
+    $tmp = $p + '.tmp'
+    $json = $Obj | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $p -Force
+  } catch {}
+}
+
+function Get-OcrInstallProgress {
+  $existing = Get-RapidOcrExePath
+  $progPath = Get-OcrProgressPath
+  if (-not (Test-Path $progPath)) {
+    if ($existing -and (Test-Path $existing)) {
+      return @{ ok = $true; state = 'done'; percent = 100; path = $existing; message = 'RapidOCR 高精度离线包已就绪' }
+    }
+    return @{ ok = $true; state = 'idle'; percent = 0; message = '' }
+  }
+  try {
+    $raw = Get-Content -LiteralPath $progPath -Raw -Encoding UTF8
+    $st = $raw | ConvertFrom-Json
+    $state = [string]$st.state
+    if (($state -eq 'downloading' -or $state -eq 'extracting' -or $state -eq 'starting') -and $st.pid) {
+      $alive = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
+      if (-not $alive) {
+        if ($existing -and (Test-Path $existing)) {
+          $doneObj = @{ ok = $true; state = 'done'; percent = 100; path = $existing; message = 'RapidOCR 高精度离线包已就绪' }
+          Write-OcrProgress $doneObj
+          return $doneObj
+        }
+        $errObj = @{ ok = $true; state = 'error'; percent = [int]($st.percent); error = '下载进程意外中断，请重试。'; message = '下载进程意外中断' }
+        Write-OcrProgress $errObj
+        return $errObj
+      }
+    }
+    return @{
+      ok = $true
+      state = $state
+      mirror = [string]$st.mirror
+      received_bytes = [long]$st.received_bytes
+      total_bytes = [long]$st.total_bytes
+      percent = [int]$st.percent
+      speed_kbps = [double]$st.speed_kbps
+      message = [string]$st.message
+      error = [string]$st.error
+      pid = if ($st.pid) { [int]$st.pid } else { 0 }
+    }
+  } catch {
+    return @{ ok = $true; state = 'idle'; percent = 0; message = '' }
+  }
+}
+
+function Stop-RapidOcrInstall {
+  $progPath = Get-OcrProgressPath
+  $ocrDir = Get-OcrDir
+  if (Test-Path $progPath) {
+    try {
+      $st = Get-Content -LiteralPath $progPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($st.pid) {
+        Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue
+      }
+    } catch {}
+  }
+  foreach ($fn in @('RapidOCR-json_v0.2.0.7z', 'RapidOCR-json_v0.2.0.7z.part')) {
+    $fp = Join-Path $ocrDir $fn
+    if (Test-Path $fp) { try { Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue } catch {} }
+  }
+  Write-OcrProgress @{
+    state = 'cancelled'
+    percent = 0
+    received_bytes = 0
+    total_bytes = 0
+    speed_kbps = 0
+    message = '已取消下载'
+    error = ''
+    pid = 0
+    updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+  }
+  return @{ ok = $true; state = 'cancelled'; message = '已取消下载' }
+}
+
 function Install-RapidOcrPackage {
   $ocrDir = Get-OcrDir
   New-Item -ItemType Directory -Force -Path $ocrDir | Out-Null
   $existing = Get-RapidOcrExePath
   if ($existing -and (Test-Path $existing)) {
-    return @{ ok = $true; already_installed = $true; path = $existing; message = 'RapidOCR 高精度离线包已就绪' }
+    return @{ ok = $true; already_installed = $true; state = 'done'; percent = 100; path = $existing; message = 'RapidOCR 高精度离线包已就绪（升级软件无需重下）' }
   }
+  $cur = Get-OcrInstallProgress
+  if ($cur.state -in @('starting', 'downloading', 'extracting')) {
+    return @{ ok = $true; running = $true; state = $cur.state; percent = $cur.percent; message = $cur.message }
+  }
+
+  $workerPath = Join-Path $ocrDir 'install_worker.ps1'
+  $workerCode = @'
+param([string]$OcrDir)
+$ErrorActionPreference = 'Stop'
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
+} catch {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+$progPath = Join-Path $OcrDir 'install_progress.json'
+function Set-Prog {
+  param([string]$State, [string]$Mirror, [long]$Recv, [long]$Total, [int]$Pct, [double]$SpeedKbps, [string]$Msg, [string]$Err)
+  $obj = @{
+    state = $State
+    mirror = $Mirror
+    received_bytes = $Recv
+    total_bytes = $Total
+    percent = $Pct
+    speed_kbps = [Math]::Round($SpeedKbps, 1)
+    message = $Msg
+    error = $Err
+    pid = $PID
+    updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+  }
+  $tmp = $progPath + '.tmp'
+  [System.IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $progPath -Force
+}
+
+function Find-RapidExe {
+  $direct = Join-Path $OcrDir 'RapidOCR-json.exe'
+  if (Test-Path $direct) { return $direct }
+  $found = Get-ChildItem -Path $OcrDir -Recurse -Filter 'RapidOCR-json.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($found) { return $found.FullName }
+  return ''
+}
+
+try {
   $tarCmd = Get-Command 'tar.exe' -ErrorAction SilentlyContinue
-  $sevenZip = @(
-    'C:\Program Files\7-Zip\7z.exe',
-    'C:\Program Files (x86)\7-Zip\7z.exe'
-  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $sevenZip = @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
   if (-not $sevenZip -and -not $tarCmd) {
-    return @{
-      ok = $false
-      error = '当前系统缺少 7z 解压工具（Win10 可继续直接使用内置 Windows 离线 OCR）。'
-    }
+    Set-Prog 'error' '' 0 0 0 0 '缺少解压工具' '当前系统缺少 7z/tar 解压工具，可继续使用 Windows 原生离线 OCR。'
+    exit 1
   }
+
   $rawUrl = 'https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z'
-  $urls = @(
-    ('https://gh-proxy.org/' + $rawUrl),
-    ('https://ghfast.top/' + $rawUrl),
-    $rawUrl
+  $sources = @(
+    @{ name = 'gh-proxy.org'; url = ('https://gh-proxy.org/' + $rawUrl) },
+    @{ name = 'ghfast.top'; url = ('https://ghfast.top/' + $rawUrl) },
+    @{ name = 'github.com'; url = $rawUrl }
   )
-  $archive = Join-Path $ocrDir 'RapidOCR-json_v0.2.0.7z'
+  $partFile = Join-Path $OcrDir 'RapidOCR-json_v0.2.0.7z.part'
+  $archive = Join-Path $OcrDir 'RapidOCR-json_v0.2.0.7z'
   $downloaded = $false
   $lastErr = ''
-  foreach ($u in $urls) {
+
+  foreach ($src in $sources) {
+    if (Test-Path $partFile) { try { Remove-Item -LiteralPath $partFile -Force -ErrorAction SilentlyContinue } catch {} }
+    Set-Prog 'downloading' $src.name 0 73500000 0 0 ('正在连接下载源 ' + $src.name + '…') ''
+    $resp = $null; $inStream = $null; $outStream = $null
     try {
-      Invoke-WebRequest -Uri $u -OutFile $archive -TimeoutSec 90 -UseBasicParsing -UserAgent 'Mozilla/5.0'
-      if ((Test-Path $archive) -and ((Get-Item $archive).Length -gt 10000000)) {
+      $req = [System.Net.HttpWebRequest]::Create($src.url)
+      $req.Timeout = 15000
+      $req.ReadWriteTimeout = 20000
+      $req.AllowAutoRedirect = $true
+      $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36'
+      $resp = $req.GetResponse()
+      $total = [long]$resp.ContentLength
+      if ($total -le 0) { $total = 73500000 }
+      $inStream = $resp.GetResponseStream()
+      $outStream = [System.IO.File]::Create($partFile)
+      $buf = New-Object byte[] 65536
+      $received = [long]0
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $lastEmit = [long]0
+      while ($true) {
+        $read = $inStream.Read($buf, 0, $buf.Length)
+        if ($read -le 0) { break }
+        $outStream.Write($buf, 0, $read)
+        $received += $read
+        $ms = $sw.ElapsedMilliseconds
+        if (($ms - $lastEmit) -ge 350) {
+          $lastEmit = $ms
+          $pct = [Math]::Min(94, [int][Math]::Floor(($received * 94.0) / $total))
+          $kbps = if ($ms -gt 0) { ($received / 1024.0) / ($ms / 1000.0) } else { 0 }
+          $mbDone = [Math]::Round($received / 1048576.0, 1)
+          $mbTotal = [Math]::Round($total / 1048576.0, 1)
+          $spdTxt = if ($kbps -ge 1024) { ([Math]::Round($kbps / 1024.0, 1).ToString() + ' MB/s') } else { ([Math]::Round($kbps, 0).ToString() + ' KB/s') }
+          Set-Prog 'downloading' $src.name $received $total $pct $kbps ('正在从 ' + $src.name + ' 下载：' + $mbDone + ' / ' + $mbTotal + ' MB · ' + $spdTxt) ''
+        }
+      }
+      $outStream.Close(); $outStream = $null
+      $inStream.Close(); $inStream = $null
+      $resp.Close(); $resp = $null
+      if ((Test-Path $partFile) -and ((Get-Item $partFile).Length -gt 10000000)) {
+        Move-Item -LiteralPath $partFile -Destination $archive -Force
         $downloaded = $true
         break
+      } else {
+        $lastErr = '文件大小异常'
       }
     } catch {
       $lastErr = $_.Exception.Message
+    } finally {
+      if ($outStream) { try { $outStream.Dispose() } catch {} }
+      if ($inStream) { try { $inStream.Dispose() } catch {} }
+      if ($resp) { try { $resp.Close() } catch {} }
     }
   }
+
   if (-not $downloaded) {
-    return @{ ok = $false; error = ('RapidOCR 离线包下载失败，可继续使用 Windows 离线 OCR。原因: ' + $lastErr) }
+    Set-Prog 'error' '' 0 0 0 0 '下载失败' ('各下载源均失败，可稍后重试或继续使用 Windows 原生离线 OCR。原因: ' + $lastErr)
+    exit 1
   }
+
+  $archLen = (Get-Item $archive).Length
+  Set-Prog 'extracting' '' $archLen $archLen 95 0 '下载完成，正在解压 RapidOCR 引擎（约需 5-15 秒）…' ''
   $extracted = $false
   if ($sevenZip) {
-    $p = Start-Process -FilePath $sevenZip -ArgumentList @('x', ('"' + $archive + '"'), ('-o"' + $ocrDir + '"'), '-y') -Wait -PassThru -WindowStyle Hidden
-    if ($p.ExitCode -eq 0 -and (Get-RapidOcrExePath)) { $extracted = $true }
+    $p = Start-Process -FilePath $sevenZip -ArgumentList @('x', ('"' + $archive + '"'), ('-o"' + $OcrDir + '"'), '-y') -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -eq 0 -and (Find-RapidExe)) { $extracted = $true }
   }
   if (-not $extracted -and $tarCmd) {
-    $p = Start-Process -FilePath $tarCmd.Source -ArgumentList @('-xf', ('"' + $archive + '"'), '-C', ('"' + $ocrDir + '"')) -Wait -PassThru -WindowStyle Hidden
-    if ($p.ExitCode -eq 0 -and (Get-RapidOcrExePath)) { $extracted = $true }
+    $p = Start-Process -FilePath $tarCmd.Source -ArgumentList @('-xf', ('"' + $archive + '"'), '-C', ('"' + $OcrDir + '"')) -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -eq 0 -and (Find-RapidExe)) { $extracted = $true }
   }
   try { Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue } catch {}
-  $finalExe = Get-RapidOcrExePath
+  $finalExe = Find-RapidExe
   if (-not $extracted -or -not $finalExe) {
-    return @{
-      ok = $false
-      error = '当前系统无法解压 .7z 文件，可先安装 7-Zip 后重试，或直接使用已就绪的 Windows 离线 OCR。'
-    }
+    Set-Prog 'error' '' 0 0 0 0 '解压失败' '当前系统无法解压 .7z 文件，可安装 7-Zip 后重试，或直接使用 Windows 原生离线 OCR。'
+    exit 1
   }
-  return @{ ok = $true; path = $finalExe; message = 'RapidOCR 高精度离线包安装完成' }
+  Set-Prog 'done' '' $archLen $archLen 100 0 'RapidOCR 高精度离线包安装完成（以后升级软件无需重下）！' ''
+} catch {
+  Set-Prog 'error' '' 0 0 0 0 '安装异常' $_.Exception.Message
+  exit 1
+}
+'@
+  [System.IO.File]::WriteAllText($workerPath, $workerCode, (New-Object System.Text.UTF8Encoding($true)))
+  $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $workerPath, '-OcrDir', $ocrDir) -PassThru
+  Write-OcrProgress @{
+    state = 'starting'
+    mirror = ''
+    received_bytes = 0
+    total_bytes = 73500000
+    percent = 1
+    speed_kbps = 0
+    message = '正在启动后台下载…'
+    error = ''
+    pid = $proc.Id
+    updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+  }
+  return @{ ok = $true; started = $true; state = 'starting'; pid = $proc.Id; message = '已开始后台下载 RapidOCR 高精度离线包' }
 }
 
 function Send-JsonResponse {
@@ -1988,6 +2183,11 @@ function Send-JsonResponse {
           continue
         }
 
+        if ($method -eq 'GET' -and $path -eq '/ocr/install-progress') {
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-OcrInstallProgress)
+          continue
+        }
+
         if ($method -eq 'GET' -and $path -eq '/kdocs-cli/status') {
           Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-KdocsCliStatus)
           continue
@@ -2067,6 +2267,10 @@ function Send-JsonResponse {
           }
           if ($path -eq '/ocr/install-rapidocr') {
             Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Install-RapidOcrPackage)
+            continue
+          }
+          if ($path -eq '/ocr/install-cancel') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Stop-RapidOcrInstall)
             continue
           }
         }
