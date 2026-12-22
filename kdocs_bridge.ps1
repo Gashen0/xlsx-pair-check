@@ -457,7 +457,7 @@ function Invoke-RapidOcrFile {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $ExePath
   $psi.WorkingDirectory = (Split-Path -Parent $ExePath)
-  $psi.Arguments = '--image_path="' + $ImagePath + '" --ensureAscii=0'
+  $psi.Arguments = '--image_path=' + $ImagePath + ' --ensureAscii=1'
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
   $psi.UseShellExecute = $false
@@ -465,12 +465,13 @@ function Invoke-RapidOcrFile {
   $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
   $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
   $proc = [System.Diagnostics.Process]::Start($psi)
+  # Read stdout BEFORE WaitForExit to avoid pipe buffer deadlock!
+  $stdout = $proc.StandardOutput.ReadToEnd()
+  $stderr = $proc.StandardError.ReadToEnd()
   if (-not $proc.WaitForExit(30000)) {
     try { $proc.Kill() } catch {}
     throw 'RapidOCR 识别超时（超过30秒）'
   }
-  $stdout = $proc.StandardOutput.ReadToEnd()
-  $stderr = $proc.StandardError.ReadToEnd()
   if ([string]::IsNullOrWhiteSpace($stdout)) {
     throw ('RapidOCR 未返回输出: ' + $stderr)
   }
