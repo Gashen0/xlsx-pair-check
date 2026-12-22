@@ -602,10 +602,21 @@ function Invoke-WinMediaOcrFile {
       }
       if ($minX -eq [double]::MaxValue) { continue }
       $txt = [string]$ln.Text
-      # Remove spaces injected between adjacent CJK characters by Windows.Media.Ocr
+      # Normalize Windows.Media.Ocr fullwidth punctuation & CJK/digit spacing
+      $txt = $txt -replace '：', ':' -replace '，', ',' -replace '（', '(' -replace '）', ')' -replace '＞', '>' -replace '〉', '>' -replace '＜', '<' -replace '〈', '<' -replace '￥', '¥'
+      $txt = [regex]::Replace($txt, '(\d)\s*[·•.]\s*(\d)', '$1.$2')
+      $txt = [regex]::Replace($txt, '(\d)\s*[一–—-]\s*(\d)', '$1-$2')
+      $txt = [regex]::Replace($txt, '(\*)\s+(?=\*)', '$1')
+      $txt = [regex]::Replace($txt, '(\d)\s*:\s*(\d)', '$1:$2')
+      $txt = [regex]::Replace($txt, '(\d{4}-\d{2}-\d{2})(\d{2}:\d{2})', '$1 $2')
+      $txt = [regex]::Replace($txt, '(\d)\s+(?=\*)', '$1')
+      $txt = [regex]::Replace($txt, '(\*)\s+(?=\d)', '$1')
+      $txt = [regex]::Replace($txt, '(\d)\s+(?=\d)', '$1')
+      $txt = [regex]::Replace($txt, '(\d{4}-\d{2}-\d{2})(\d{2}:\d{2})', '$1 $2')
       $txt = [regex]::Replace($txt, '(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', '')
-      $txt = [regex]::Replace($txt, '(?<=[\u4e00-\u9fff])\s+(?=[：:，,。！？、）)])', '')
-      $txt = [regex]::Replace($txt, '(?<=[（(：:])\s+(?=[\u4e00-\u9fff])', '')
+      $txt = [regex]::Replace($txt, '(?<=[\u4e00-\u9fff])\s+(?=[:：,，。！？、)）>＞])', '')
+      $txt = [regex]::Replace($txt, '(?<=[(（:：¥])\s+(?=[\u4e00-\u9fff\d])', '')
+      $txt = [regex]::Replace($txt, '(?<=¥)\s+(?=\d)', '')
       $txt = $txt.Trim()
       if ($txt -eq '') { continue }
       $lines += @{
