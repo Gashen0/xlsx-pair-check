@@ -1,11 +1,11 @@
 {
   "schema": 2,
   "channel": "stable-wasm",
-  "version": "2.13.3",
-  "tag": "v2.13.3",
-  "file": "stable/v2.13.3/index.html",
-  "size": 9872044,
-  "sha256": "0fd64116bc5b67fe73e3b5b6edf7a4a2e8042ab1e178cabb79500d4860e8b91b",
+  "version": "2.13.4",
+  "tag": "v2.13.4",
+  "file": "stable/v2.13.4/index.html",
+  "size": 9872669,
+  "sha256": "ee4efa166ca3ab74b5eac82d95856a29760cfba63f6bf28e4da6ad11276d8880",
   "min_updater_version": "2.10.4",
-  "notes": "v2.13.3：新增独立放大核对工作台（侧边操控栏、独立悬浮窗拖拽调大小、收起侧栏、表格单独缩放）；更新完成后自动关闭旧版窗口确保唯一窗口；修复切换截图出表返回核对页异常及 4幢1-504 地址误报栋不同"
+  "notes": "v2.13.4：点击「开始核对预览」默认自动进入大屏放大核对模式（左侧操控栏 + 右侧全高表格，支持独立悬浮窗/收起侧栏/单独缩放/Esc退出）"
 }
