@@ -1,11 +1,11 @@
 {
   "schema": 2,
   "channel": "stable-wasm",
-  "version": "2.13.4",
-  "tag": "v2.13.4",
-  "file": "stable/v2.13.4/index.html",
-  "size": 9872669,
-  "sha256": "ee4efa166ca3ab74b5eac82d95856a29760cfba63f6bf28e4da6ad11276d8880",
+  "version": "2.13.5",
+  "tag": "v2.13.5",
+  "file": "stable/v2.13.5/index.html",
+  "size": 9874408,
+  "sha256": "f37556d955f159cd7b8ec7debd11488a32d78963f0767bbf528e2a57d12ca378",
   "min_updater_version": "2.10.4",
-  "notes": "v2.13.4：点击「开始核对预览」默认自动进入大屏放大核对模式（左侧操控栏 + 右侧全高表格，支持独立悬浮窗/收起侧栏/单独缩放/Esc退出）"
+  "notes": "v2.13.5：修复 Windows 端 AI 视觉接口返回中文乱码；修复 WPS/金山文档/本地 Excel 标黄未覆盖整行溢出文字的问题；API 配置持久化到本机目录，更新版本后自动保留无需重填"
 }

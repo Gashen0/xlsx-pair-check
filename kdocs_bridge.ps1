@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$BridgeVersion = '2.13.4'
+$BridgeVersion = '2.13.5'
 $ListenUrl = 'http://127.0.0.1:18421/'
 $HealthUrl = 'http://127.0.0.1:18421/health'
 
@@ -385,6 +385,113 @@ function Get-OcrStatus {
   }
 }
 
+function Get-VlmConfigPath {
+  return Join-Path $env:LOCALAPPDATA 'XlsxPairCheck\vlm_config.json'
+}
+
+function Get-SavedVlmConfig {
+  $p = Get-VlmConfigPath
+  if (-not (Test-Path -LiteralPath $p)) {
+    return @{ ok = $true; base_url = ''; api_key = ''; model = ''; ocr_mode = '' }
+  }
+  try {
+    $raw = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
+    $obj = $raw | ConvertFrom-Json
+    return @{
+      ok = $true
+      base_url = if ($obj.base_url) { [string]$obj.base_url } else { '' }
+      api_key = if ($obj.api_key) { [string]$obj.api_key } else { '' }
+      model = if ($obj.model) { [string]$obj.model } else { '' }
+      ocr_mode = if ($obj.ocr_mode) { [string]$obj.ocr_mode } else { '' }
+    }
+  } catch {
+    return @{ ok = $true; base_url = ''; api_key = ''; model = ''; ocr_mode = '' }
+  }
+}
+
+function Save-VlmConfig {
+  param($Payload)
+  $p = Get-VlmConfigPath
+  $dir = Split-Path -Parent $p
+  if (-not (Test-Path -LiteralPath $dir)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  }
+  if ($Payload.clear -eq $true) {
+    if (Test-Path -LiteralPath $p) {
+      Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    }
+    return @{ ok = $true; cleared = $true }
+  }
+  $obj = @{
+    base_url = if ($Payload.base_url) { ([string]$Payload.base_url).Trim() } else { '' }
+    api_key = if ($Payload.api_key) { ([string]$Payload.api_key).Trim() } else { '' }
+    model = if ($Payload.model) { ([string]$Payload.model).Trim() } else { '' }
+    ocr_mode = if ($Payload.ocr_mode) { ([string]$Payload.ocr_mode).Trim() } else { '' }
+  }
+  $json = $obj | ConvertTo-Json -Depth 4
+  [System.IO.File]::WriteAllText($p, $json, (New-Object System.Text.UTF8Encoding($false)))
+  return @{ ok = $true }
+}
+
+function Invoke-Utf8JsonRequest {
+  param(
+    [string]$Uri,
+    [string]$Method = 'GET',
+    [hashtable]$Headers = @{},
+    [string]$BodyJson = $null,
+    [int]$TimeoutSec = 90
+  )
+  $req = [System.Net.HttpWebRequest]::Create($Uri)
+  $req.Method = $Method
+  $req.Timeout = $TimeoutSec * 1000
+  $req.ReadWriteTimeout = $TimeoutSec * 1000
+  $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+  foreach ($k in $Headers.Keys) {
+    $req.Headers[$k] = [string]$Headers[$k]
+  }
+  if ($null -ne $BodyJson) {
+    $req.ContentType = 'application/json; charset=utf-8'
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($BodyJson)
+    $req.ContentLength = $bytes.Length
+    $reqStream = $req.GetRequestStream()
+    try {
+      $reqStream.Write($bytes, 0, $bytes.Length)
+    } finally {
+      $reqStream.Dispose()
+    }
+  }
+  try {
+    $resp = $req.GetResponse()
+    try {
+      $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+      try {
+        $text = $sr.ReadToEnd()
+      } finally {
+        $sr.Dispose()
+      }
+    } finally {
+      $resp.Close()
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    return ($text | ConvertFrom-Json)
+  } catch [System.Net.WebException] {
+    $errResp = $_.Exception.Response
+    if ($errResp) {
+      $code = [int]$errResp.StatusCode
+      $detail = ''
+      try {
+        $sr = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $detail = $sr.ReadToEnd()
+        $sr.Dispose()
+      } catch {}
+      try { $errResp.Close() } catch {}
+      if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
+      throw ("HTTP ${code}: ${detail}")
+    }
+    throw
+  }
+}
+
 function Invoke-OcrVlm {
   param($Payload)
   $baseUrl = [string]$Payload.base_url
@@ -403,26 +510,7 @@ function Invoke-OcrVlm {
     Authorization = ('Bearer ' + $apiKey)
   }
   if ($Payload.test_only -eq $true) {
-    try {
-      $resp = Invoke-RestMethod -Uri ($base + '/models') -Headers $headers -Method Get -TimeoutSec 20
-    } catch [System.Net.WebException] {
-      $errResp = $_.Exception.Response
-      if ($errResp) {
-        $code = [int]$errResp.StatusCode
-        $detail = ''
-        try {
-          $sr = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-          $detail = $sr.ReadToEnd()
-          $sr.Dispose()
-        } catch {}
-        try { $errResp.Close() } catch {}
-        if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
-        throw ("HTTP ${code}: ${detail}")
-      }
-      throw
-    } catch {
-      throw
-    }
+    $resp = Invoke-Utf8JsonRequest -Uri ($base + '/models') -Method 'GET' -Headers $headers -TimeoutSec 20
     $cnt = 0
     if ($resp -and $resp.data) { $cnt = @($resp.data).Count }
     return @{
@@ -457,27 +545,7 @@ function Invoke-OcrVlm {
     )
   }
   $bodyJson = $bodyObj | ConvertTo-Json -Depth 10 -Compress
-  $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyJson)
-  try {
-    $res = Invoke-RestMethod -Uri ($base + '/chat/completions') -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 90
-  } catch [System.Net.WebException] {
-    $errResp = $_.Exception.Response
-    if ($errResp) {
-      $code = [int]$errResp.StatusCode
-      $detail = ''
-      try {
-        $sr = New-Object System.IO.StreamReader($errResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-        $detail = $sr.ReadToEnd()
-        $sr.Dispose()
-      } catch {}
-      try { $errResp.Close() } catch {}
-      if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) }
-      throw ("HTTP ${code}: ${detail}")
-    }
-    throw
-  } catch {
-    throw
-  }
+  $res = Invoke-Utf8JsonRequest -Uri ($base + '/chat/completions') -Method 'POST' -Headers $headers -BodyJson $bodyJson -TimeoutSec 90
   $content = $res.choices[0].message.content
   if ($content -is [System.Array]) {
     $content = (($content | ForEach-Object { [string]$_.text }) -join '')
@@ -1308,17 +1376,26 @@ function Send-JsonResponse {
       [int]$ur.Column + [int]$ur.Columns.Count - 1
     } else { 1 }
     if ($lastCol -lt 1) { $lastCol = 1 }
-    $endCol = Get-ColLetter -ColNum $lastCol
+    $fallbackEndCol = Get-ColLetter -ColNum ([Math]::Max($lastCol + 12, 26))
     $mode = if ([string]$Payload.mode -eq 'restore') { 'restore' } else { 'highlight' }
     $cnt = 0
     foreach ($r in @($Payload.rows)) {
       $rowNo = [int]$r
       if ($rowNo -lt 1) { continue }
-      $rng = $ws.Range("A${rowNo}:${endCol}${rowNo}")
-      if ($mode -eq 'restore') {
-        $rng.Interior.ColorIndex = -4142
-      } else {
-        $rng.Interior.Color = 65535
+      try {
+        $rng = $ws.Rows.Item($rowNo)
+        if ($mode -eq 'restore') {
+          $rng.Interior.ColorIndex = -4142
+        } else {
+          $rng.Interior.Color = 65535
+        }
+      } catch {
+        $rng = $ws.Range("A${rowNo}:${fallbackEndCol}${rowNo}")
+        if ($mode -eq 'restore') {
+          $rng.Interior.ColorIndex = -4142
+        } else {
+          $rng.Interior.Color = 65535
+        }
       }
       $cnt++
     }
@@ -2150,7 +2227,8 @@ function Send-JsonResponse {
     }
 
     $maxCols = if ($Payload.maxCols -and [int]$Payload.maxCols -gt 0) { [int]$Payload.maxCols } else { 1 }
-    $colTo = [Math]::Max(0, $maxCols - 1)
+    $targetCols = [Math]::Max($maxCols + 12, 26)
+    $colTo = [Math]::Max(0, $targetCols - 1)
     $mode = if ([string]$Payload.mode -eq 'restore') { 'restore' } else { 'highlight' }
     $fillObj = if ($mode -eq 'restore') {
       @{ type = 0; back = @{ type = 254; value = 0; tint = 0 }; fore = @{ type = 255; value = 0; tint = 0 } }
@@ -2219,6 +2297,11 @@ function Send-JsonResponse {
 
         if ($method -eq 'GET' -and $path -eq '/ocr/status') {
           Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-OcrStatus)
+          continue
+        }
+
+        if ($method -eq 'GET' -and $path -eq '/ocr/vlm-config') {
+          Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Get-SavedVlmConfig)
           continue
         }
 
@@ -2302,6 +2385,10 @@ function Send-JsonResponse {
           }
           if ($path -eq '/ocr/vlm') {
             Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Invoke-OcrVlm -Payload $payload)
+            continue
+          }
+          if ($path -eq '/ocr/vlm-config') {
+            Send-JsonResponse -Resp $resp -StatusCode 200 -Object (Save-VlmConfig -Payload $payload)
             continue
           }
           if ($path -eq '/ocr/install-rapidocr') {
